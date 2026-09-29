@@ -1,0 +1,12 @@
+{
+  "name": "mubas-slsms",
+  "private": true,
+  "description": "MUBAS Smart Library Seat Management System",
+  "scripts": {
+    "build": "npm --prefix Backend ci --omit=dev",
+    "start": "npm --prefix Backend start"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
