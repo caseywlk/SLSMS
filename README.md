@@ -40,7 +40,7 @@ Camera reports update unreserved seats between **Available** and **Occupied**. T
 
 ## Run it
 
-1. Start MySQL in XAMPP and import the supplied `mubas_seats (1).sql` database if it is not already present.
+1. Start MySQL in XAMPP and create an empty `mubas_seats` database. The backend creates all tables on first start (importing `mubas_seats (1).sql` also still works).
 2. Confirm the database credentials in `Backend/.env`.
 3. Start the backend from the `Backend` folder with `npm.cmd start`.
 4. Open `http://localhost:5000` in a browser.

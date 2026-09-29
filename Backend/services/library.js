@@ -80,12 +80,31 @@ async function syncFloorPlanSeats() {
   }
 }
 
+async function isAutoIncrement(table, column) {
+  const [rows] = await db.query("SELECT 1 FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ? AND extra LIKE '%auto_increment%'", [table, column]);
+  return rows.length > 0;
+}
+
+// A fresh database (e.g. a new hosted MySQL) gets the core tables in their final shape, so no SQL import is needed.
+async function createCoreTables() {
+  const [rows] = await db.query("SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'users'");
+  if (rows.length) return;
+  await db.query("CREATE TABLE users (user_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, student_id VARCHAR(20) NULL, full_name VARCHAR(100) NOT NULL, email VARCHAR(100) NOT NULL, password_hash VARCHAR(255) NOT NULL, role ENUM('Student', 'Staff', 'Admin') DEFAULT 'Student', is_active TINYINT DEFAULT NULL, created_at DATETIME DEFAULT NULL, UNIQUE INDEX uniq_users_student_id (student_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+  await db.query("CREATE TABLE seats (seat_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, seat_code VARCHAR(16) NOT NULL, section VARCHAR(30) DEFAULT NULL, floor TINYINT DEFAULT NULL, has_socket TINYINT DEFAULT NULL, status ENUM('available', 'booked', 'pending', 'occupied', 'almostfree', 'out_of_service') NOT NULL DEFAULT 'available', seat_type VARCHAR(20) NOT NULL DEFAULT 'study', layout_zone VARCHAR(80) NULL, layout_style VARCHAR(20) NULL, layout_row SMALLINT NULL, layout_side VARCHAR(12) NULL, layout_position SMALLINT NULL, is_enabled TINYINT(1) NOT NULL DEFAULT 1) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+  await db.query("CREATE TABLE bookings (booking_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, session_start DATETIME DEFAULT NULL, session_end DATETIME DEFAULT NULL, status ENUM('upcoming', 'active', 'completed', 'cancelled', 'no-show') DEFAULT 'upcoming', created_at DATETIME DEFAULT NULL, user_id INT DEFAULT NULL, seat_id INT DEFAULT NULL, checkin_warning_sent TINYINT(1) NOT NULL DEFAULT 0, session_warning_sent TINYINT(1) NOT NULL DEFAULT 0, FOREIGN KEY (user_id) REFERENCES users (user_id), FOREIGN KEY (seat_id) REFERENCES seats (seat_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+  await db.query('CREATE TABLE checkins (checkin_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, checkin_time DATETIME DEFAULT NULL, checkout_time DATETIME DEFAULT NULL, checked_in_by INT DEFAULT NULL, booking_id INT DEFAULT NULL, FOREIGN KEY (checked_in_by) REFERENCES users (user_id), FOREIGN KEY (booking_id) REFERENCES bookings (booking_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+  await db.query("CREATE TABLE notifications (notif_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, type ENUM('confirmation', 'reminder', 'release', 'cancellation', 'alert') NOT NULL, message TEXT DEFAULT NULL, is_read TINYINT DEFAULT NULL, created_at DATETIME DEFAULT NULL, user_id INT DEFAULT NULL, booking_id INT DEFAULT NULL, FOREIGN KEY (user_id) REFERENCES users (user_id), FOREIGN KEY (booking_id) REFERENCES bookings (booking_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+  await db.query('CREATE TABLE audit_logs (log_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, action VARCHAR(30) DEFAULT NULL, target_table VARCHAR(30) DEFAULT NULL, target_id INT DEFAULT NULL, performed_at DATETIME DEFAULT NULL, notes TEXT DEFAULT NULL, user_id INT DEFAULT NULL, FOREIGN KEY (user_id) REFERENCES users (user_id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4');
+  console.log('Created core tables in an empty database.');
+}
+
 async function bootstrapDatabase() {
+  await createCoreTables();
   if (!await columnExists('users', 'student_id')) await db.query('ALTER TABLE users ADD COLUMN student_id VARCHAR(20) NULL AFTER user_id, ADD UNIQUE INDEX uniq_users_student_id (student_id)');
-  await db.query('ALTER TABLE users MODIFY user_id INT NOT NULL AUTO_INCREMENT, MODIFY full_name VARCHAR(100) NOT NULL, MODIFY email VARCHAR(100) NOT NULL');
-  for (const table of ['seats', 'bookings', 'checkins', 'notifications', 'audit_logs']) {
-    const column = { seats: 'seat_id', bookings: 'booking_id', checkins: 'checkin_id', notifications: 'notif_id', audit_logs: 'log_id' }[table];
-    await db.query(`ALTER TABLE ${table} MODIFY ${column} INT NOT NULL AUTO_INCREMENT`);
+  await db.query('ALTER TABLE users MODIFY full_name VARCHAR(100) NOT NULL, MODIFY email VARCHAR(100) NOT NULL');
+  // Primary keys referenced by foreign keys are only altered when needed; MySQL 8+ can refuse to modify them.
+  for (const [table, column] of [['users', 'user_id'], ['seats', 'seat_id'], ['bookings', 'booking_id'], ['checkins', 'checkin_id'], ['notifications', 'notif_id'], ['audit_logs', 'log_id']]) {
+    if (!await isAutoIncrement(table, column)) await db.query(`ALTER TABLE ${table} MODIFY ${column} INT NOT NULL AUTO_INCREMENT`);
   }
   await db.query("ALTER TABLE seats MODIFY seat_code VARCHAR(16) NOT NULL, MODIFY status ENUM('available', 'booked', 'pending', 'occupied', 'almostfree', 'out_of_service') NOT NULL DEFAULT 'available'");
   await db.query("ALTER TABLE notifications MODIFY type ENUM('confirmation', 'reminder', 'release', 'cancellation', 'alert') NOT NULL");
