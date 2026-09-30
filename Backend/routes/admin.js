@@ -2,7 +2,23 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const db = require('../config/db');
 const { requireRole, verifyToken } = require('../middleware/auth');
-const { audit, createImmediateBooking, notify, settings } = require('../services/library');
+const { audit, bookingRules, createImmediateBooking, notify, settings } = require('../services/library');
+
+// A camera that has not reported for this long is treated as offline rather than as "seat empty".
+const CAMERA_STALE_SECONDS = 180;
+
+// Compares what each camera sees with what the bookings say. Returns a check code per seat.
+function verifySeat(row, rules) {
+  if (Number(row.secondsSinceSeen) > CAMERA_STALE_SECONDS) return { result: 'offline', check: 'camera_offline' };
+  const occupied = Boolean(Number(row.isOccupied));
+  if (row.seatStatus === 'out_of_service') return occupied ? { result: 'alert', check: 'out_of_service_occupied' } : { result: 'confirmed', check: 'out_of_service_empty' };
+  if (row.bookingStatus === 'active') {
+    if (occupied) return { result: 'confirmed', check: 'checked_in_present' };
+    return Number(row.secondsAbsent) >= rules.cameraAbsence * 60 ? { result: 'alert', check: 'checked_in_absent' } : { result: 'away', check: 'checked_in_away' };
+  }
+  if (row.queuedStatus === 'upcoming') return occupied ? { result: 'alert', check: 'reserved_occupied' } : { result: 'confirmed', check: 'reserved_waiting' };
+  return occupied ? { result: 'alert', check: 'unbooked_occupied' } : { result: 'confirmed', check: 'available_empty' };
+}
 
 const router = express.Router();
 const seatFields = 'seat_id AS id, seat_code AS code, section, floor, has_socket AS socket, seat_type AS type, layout_zone AS zone, layout_style AS layoutStyle, layout_row AS layoutRow, layout_side AS layoutSide, layout_position AS layoutPosition, status';
@@ -16,10 +32,30 @@ router.get('/seats', verifyToken, requireRole('librarian', 'admin'), async (req,
   } catch (error) { next(error); }
 });
 
-router.get('/cameras', verifyToken, requireRole('librarian', 'admin'), async (req, res, next) => {
+router.get('/verification', verifyToken, requireRole('librarian', 'admin'), async (req, res, next) => {
   try {
-    const [observations] = await db.query(`SELECT c.camera_name AS cameraName, s.seat_code AS seatCode, c.is_occupied AS isOccupied, c.confidence, c.observed_at AS observedAt FROM camera_observations c JOIN (SELECT seat_id, MAX(observation_id) AS observation_id FROM camera_observations GROUP BY seat_id) latest ON latest.observation_id = c.observation_id JOIN seats s ON s.seat_id = c.seat_id ORDER BY c.observed_at DESC, s.seat_code LIMIT 80`);
-    res.json({ observations });
+    const rules = bookingRules(await settings());
+    const [rows] = await db.query(`SELECT s.seat_id AS seatId, s.seat_code AS seatCode, s.floor, s.status AS seatStatus, c.camera_name AS cameraName, c.is_occupied AS isOccupied, c.confidence, c.last_seen AS lastSeen,
+        TIMESTAMPDIFF(SECOND, c.last_seen, NOW()) AS secondsSinceSeen,
+        TIMESTAMPDIFF(SECOND, c.state_since, NOW()) AS secondsInState,
+        TIMESTAMPDIFF(SECOND, GREATEST(c.state_since, COALESCE(b.session_start, c.state_since)), NOW()) AS secondsAbsent,
+        b.status AS bookingStatus, u.full_name AS studentName, u.student_id AS registrationNumber,
+        n.status AS queuedStatus, nu.full_name AS queuedName, nu.student_id AS queuedRegistrationNumber
+      FROM camera_seat_state c
+      JOIN seats s ON s.seat_id = c.seat_id AND s.is_enabled = 1
+      LEFT JOIN bookings b ON b.seat_id = s.seat_id AND b.status = 'active'
+      LEFT JOIN users u ON u.user_id = b.user_id
+      LEFT JOIN bookings n ON n.seat_id = s.seat_id AND n.status = 'upcoming'
+      LEFT JOIN users nu ON nu.user_id = n.user_id
+      ORDER BY s.floor, s.seat_code`);
+    const seats = rows.map((row) => {
+      const { result, check } = verifySeat(row, rules);
+      const bookedStudent = row.bookingStatus === 'active' ? row.studentName : row.queuedName;
+      const bookedRegistration = row.bookingStatus === 'active' ? row.registrationNumber : row.queuedRegistrationNumber;
+      return { seatId: row.seatId, seatCode: row.seatCode, floor: row.floor, cameraName: row.cameraName, lastSeen: row.lastSeen, confidence: row.confidence === null ? null : Number(row.confidence), result, check, seconds: Number(check.startsWith('checked_in') ? row.secondsAbsent : row.secondsInState), studentName: bookedStudent || null, registrationNumber: bookedRegistration || null };
+    });
+    const count = (result) => seats.filter((seat) => seat.result === result).length;
+    res.json({ seats, summary: { covered: seats.length, confirmed: count('confirmed'), alerts: count('alert'), away: count('away'), offline: count('offline') }, absenceMinutes: rules.cameraAbsence });
   } catch (error) { next(error); }
 });
 

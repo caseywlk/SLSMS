@@ -239,7 +239,7 @@ const state = {
   deskMode: false,
   menuOpen: false,
   timersOpen: false,
-  cameras: [],
+  verification: null,
   pomodoro: { phase: "focus", secondsRemaining: null, running: false },
 };
 let pomodoroInterval = null;
@@ -601,7 +601,7 @@ async function loadData() {
   const requests = [api("/seats"), api("/notifications")];
   if (state.user.role === "student")
     requests.push(api("/bookings/my"), api("/auth/preferences"));
-  if (isStaff()) requests.push(api("/admin/cameras"));
+  if (isStaff()) requests.push(api("/admin/verification"));
   if (state.user.role === "admin")
     requests.push(
       api("/admin/users"),
@@ -621,7 +621,7 @@ async function loadData() {
     };
     if (state.pomodoro.secondsRemaining === null) resetPomodoro();
   }
-  if (isStaff()) state.cameras = results[index++].observations || [];
+  if (isStaff()) state.verification = results[index++];
   if (state.user.role === "admin") {
     state.users = results[index++].users || [];
     state.reports = results[index++];
@@ -758,7 +758,7 @@ function shell(content) {
   const menu =
     state.user.role === "student"
       ? `${navGroup("Study", [nav("overview", "Overview", "grid"), nav("seats", "Floor plans", "map"), nav("booking", "My booking", "calendar"), nav("pomodoro", "Focus timer", "timer")])}${account}`
-      : `${navGroup("Operations", [nav("overview", "Dashboard", "grid"), nav("desk", "Reception desk", "desk"), nav("seats", "Floor plans", "map"), nav("cameras", "Cameras", "camera")])}${state.user.role === "admin" ? navGroup("Administration", [nav("users", "Users", "users"), nav("reports", "Reports", "chart"), nav("settings", "Settings", "sliders")]) : ""}${account}`;
+      : `${navGroup("Operations", [nav("overview", "Dashboard", "grid"), nav("desk", "Reception desk", "desk"), nav("seats", "Floor plans", "map"), nav("cameras", "Cameras", "camera", state.verification?.summary?.alerts || 0)])}${state.user.role === "admin" ? navGroup("Administration", [nav("users", "Users", "users"), nav("reports", "Reports", "chart"), nav("settings", "Settings", "sliders")]) : ""}${account}`;
   const today = new Date().toLocaleDateString([], {
     weekday: "long",
     day: "numeric",
@@ -1058,35 +1058,50 @@ function deskPage() {
   )}<section class="desk-layout"><div class="panel desk-search-panel"><h2>Find student</h2><p class="subheading">Registration number, name, or email.</p><form id="desk-search-form" class="desk-search"><span class="search-field">${icon("search")}<input name="query" minlength="2" required placeholder="e.g. BIT/22/SS/001 or Chikondi" autocomplete="off" /></span><button class="primary-button" type="submit">Search</button></form><div class="student-results">${state.deskStudents.map((student) => `<button class="student-result ${selected?.id === student.id ? "selected" : ""}" data-action="select-desk-student" data-id="${student.id}"><span class="user-avatar small">${esc(initials(student.fullName))}</span><span><strong>${esc(student.fullName)}</strong><small>${esc(student.registrationNumber || "No registration number")} · ${esc(student.email)}</small></span>${icon("chevron")}</button>`).join("") || '<p class="empty-result">Search results will appear here.</p>'}</div></div><div>${selectedMarkup}</div></section>`;
 }
 
+// What each camera check means for the librarian.
+const CAMERA_CHECKS = {
+  checked_in_present: { title: "Student at their seat", tone: "confirmed" },
+  available_empty: { title: "Free and empty", tone: "confirmed" },
+  reserved_waiting: { title: "Reserved, waiting for arrival", tone: "confirmed" },
+  out_of_service_empty: { title: "Out of service and empty", tone: "confirmed" },
+  checked_in_away: { title: "Student briefly away", tone: "away" },
+  checked_in_absent: { title: "Checked in, but nobody at the seat", tone: "alert", action: "The student may have left without checking out. Check the seat, then check them out if they have gone." },
+  unbooked_occupied: { title: "Someone is sitting without a booking", tone: "alert", action: "Nobody has booked or checked in to this seat. Please go and check who it is." },
+  reserved_occupied: { title: "Someone is at a reserved seat that isn’t checked in", tone: "alert", action: "The student may have sat down before checking in, or it may be someone else. Please check at the seat." },
+  out_of_service_occupied: { title: "Someone is using an out-of-service seat", tone: "alert", action: "This seat is marked out of service. Please check it." },
+  camera_offline: { title: "Camera offline", tone: "offline" },
+};
+
+const formatDuration = (seconds) => {
+  const minutes = Math.max(0, Math.floor(Number(seconds) / 60));
+  return minutes < 1 ? "just now" : minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+};
+
+function verificationAlertCard(seat, absenceMinutes) {
+  const info = CAMERA_CHECKS[seat.check];
+  const who = seat.studentName ? `<span class="verify-who">${icon("user")}${esc(seat.studentName)}${seat.registrationNumber ? ` · ${esc(seat.registrationNumber)}` : ""}</span>` : "";
+  const duration = seat.check === "checked_in_absent" ? `Empty for ${formatDuration(seat.seconds)} (limit ${absenceMinutes} min)` : `Seen for ${formatDuration(seat.seconds)}`;
+  return `<article class="verify-alert"><span class="seat-chip alert">${esc(seat.seatCode.split("-")[1])}</span><div class="verify-alert-body"><strong>${esc(seat.seatCode)} · ${info.title}</strong><p>${info.action}</p><div class="verify-meta">${who}<span>${icon("clock")}${duration}</span><span>${icon("camera")}${esc(seat.cameraName)}</span></div></div><button class="secondary-button small" data-action="open-seat" data-id="${seat.seatId}">${icon("map")}Show on map</button></article>`;
+}
+
 function camerasPage() {
-  const observations = state.cameras || [];
-  const occupied = observations.filter((item) => item.isOccupied).length;
-  return `${header("Camera monitoring", "Occupancy detection", "Camera integrations send seat-level occupancy signals. The system stores occupancy metadata only, never live video.", `<button class="primary-button" data-view="station">${icon("camera")}Use this phone as a camera</button><button class="secondary-button" data-view="seats">${icon("map")}Open live floor plans</button>`)}${stats(
-    [
-      [
-        "Camera reports",
-        observations.length,
-        "Latest seat observations",
-        "blue",
-        "camera",
-      ],
-      ["Detected occupied", occupied, "Latest reports only", "orange", "users"],
-      [
-        "Detected available",
-        observations.length - occupied,
-        "Latest reports only",
-        "green",
-        "seat",
-      ],
-      [
-        "Booking protection",
-        "On",
-        "Cameras never check students in",
-        "gold",
-        "shield",
-      ],
-    ],
-  )}<section class="camera-layout"><article class="panel camera-guide"><p class="page-eyebrow">Integration status</p><h2>${observations.length ? "Receiving camera observations" : "Ready for a camera"}</h2><p><b>No CCTV needed:</b> sign in on a phone, press <b>Use this phone as a camera</b>, point it at a group of seats, and mark each seat once. The phone detects people itself and updates the floor plan.</p><p>Unreserved seats update from camera reports; bookings stay controlled by reception, so a missed detection cannot release a student’s reservation. External detectors can also post to the secure endpoint with the camera integration key.</p><code>POST /api/camera/observations</code>${note("shield", "Privacy by design", "<p>Send seat IDs such as <b>GF-001</b> or <b>FF-001</b> with occupancy results only — never student identities or video.</p>")}</article><section class="panel camera-observations table-panel"><h2>Latest observations</h2>${observations.length ? `<div class="wide-table"><div class="table-head"><span>Camera</span><span>Seat</span><span>Detected state</span><span>Observed</span></div>${observations.map((item) => `<div><span>${esc(item.cameraName)}</span><span><strong>${esc(item.seatCode)}</strong></span><span><span class="status-pill ${item.isOccupied ? "occupied" : "available"}">${item.isOccupied ? "Occupied" : "Available"}${item.confidence === null || item.confidence === undefined ? "" : ` · ${Math.round(Number(item.confidence) * 100)}%`}</span></span><span>${formatDate(item.observedAt)}</span></div>`).join("")}</div>` : emptyState("camera", "No camera reports yet", "Start a phone camera station, or connect a camera detector, to begin receiving occupancy updates.")}</section></section>`;
+  const verification = state.verification || { seats: [], summary: { covered: 0, confirmed: 0, alerts: 0, away: 0, offline: 0 }, absenceMinutes: 10 };
+  const { seats, summary, absenceMinutes } = verification;
+  const alerts = seats.filter((seat) => seat.result === "alert").sort((a, b) => b.seconds - a.seconds);
+  const others = seats.filter((seat) => seat.result !== "alert");
+  const notCovered = Math.max(0, state.seats.length - summary.covered);
+  const alertSection = !seats.length
+    ? `<section class="panel">${emptyState("camera", "No cameras reporting yet", "Start a phone camera station and mark the seats it can see. Each seat is then checked against its booking.", `<button class="primary-button" data-view="station">${icon("camera")}Use this phone as a camera</button>`)}</section>`
+    : `<section class="panel verify-panel"><div class="panel-head"><div><h2>${alerts.length ? `${alerts.length} ${alerts.length === 1 ? "seat needs" : "seats need"} checking` : "Everything matches"}</h2><p>Seats where the camera and the bookings disagree.</p></div></div>${alerts.length ? `<div class="verify-alerts">${alerts.map((seat) => verificationAlertCard(seat, absenceMinutes)).join("")}</div>` : `<div class="empty-inline">${icon("check")}<p>Every seat the cameras can see matches its booking.</p></div>`}</section>`;
+  const confirmedList = others.length
+    ? `<section class="panel table-panel"><div class="panel-head"><div><h2>All covered seats</h2><p>Updated every few seconds while a camera is running.</p></div></div><div class="wide-table"><div class="table-head"><span>Seat</span><span>Camera check</span><span>Booked student</span><span>Camera</span></div>${others.map((seat) => `<div><span><strong>${esc(seat.seatCode)}</strong><small>${floorLabel(seat.floor)}</small></span><span><span class="verify-pill ${CAMERA_CHECKS[seat.check].tone}">${CAMERA_CHECKS[seat.check].title}${seat.check === "checked_in_away" ? ` · ${formatDuration(seat.seconds)}` : ""}</span></span><span>${seat.studentName ? esc(seat.studentName) : '<span class="muted-text">—</span>'}</span><span>${esc(seat.cameraName)}<small>${seat.result === "offline" ? `Last report ${formatDate(seat.lastSeen)}` : ""}</small></span></div>`).join("")}</div></section>`
+    : "";
+  return `${header("Camera checks", "Seat verification", `Cameras confirm that checked-in students are at their seats and that free seats are really free. They never change bookings or seat status — anything that doesn’t match is listed here for you to check.`, `<button class="primary-button" data-view="station">${icon("camera")}Use this phone as a camera</button><button class="secondary-button" data-view="seats">${icon("map")}Open floor plans</button>`)}${stats([
+    ["Confirmed", summary.confirmed, "Camera matches the booking", "green", "check"],
+    ["Need checking", summary.alerts, "Camera and booking disagree", "red", "alert"],
+    ["Briefly away", summary.away, `Flagged after ${absenceMinutes} min`, "gold", "clock"],
+    ["Not covered", notCovered + summary.offline, `${summary.offline} offline · ${notCovered} without a camera`, "blue", "camera"],
+  ])}${alertSection}${confirmedList}`;
 }
 
 function occupancyPanel() {
@@ -1131,7 +1146,9 @@ function attentionPanel() {
     )
     .sort((a, b) => a.timing.seconds - b.timing.seconds)
     .slice(0, 7);
-  return `<section class="panel attention-panel"><div class="panel-head"><div><h2>Needs attention</h2><p>Arrivals due and sessions ending soon.</p></div><button class="text-button" data-view="desk">Open desk</button></div>${items.length ? `<ul class="attention-list">${items.map(({ seat, status, timing }) => `<li><button class="attention-item" data-action="open-seat" data-id="${seat.id}"><span class="seat-chip ${esc(status)}">${esc(seat.code.split("-")[1])}</span><span><strong>${esc(seat.code)} · ${esc(timing.type === "release" ? "Final warning" : statusLabel(status))}</strong><small data-live-seat-time="${seat.id}">${esc(timingText(seat, true))}</small></span>${icon("chevron")}</button></li>`).join("")}</ul>` : `<div class="empty-inline">${icon("check")}<p>Nothing needs action right now.</p></div>`}</section>`;
+  const cameraAlerts = (state.verification?.seats || []).filter((seat) => seat.result === "alert");
+  const cameraItems = cameraAlerts.map((seat) => `<li><button class="attention-item" data-view="cameras"><span class="seat-chip alert">${esc(seat.seatCode.split("-")[1])}</span><span><strong>${esc(seat.seatCode)} · Camera check</strong><small>${esc(CAMERA_CHECKS[seat.check].title)}</small></span>${icon("chevron")}</button></li>`).join("");
+  return `<section class="panel attention-panel"><div class="panel-head"><div><h2>Needs attention</h2><p>Camera checks, arrivals due, and sessions ending soon.</p></div><button class="text-button" data-view="desk">Open desk</button></div>${items.length || cameraAlerts.length ? `<ul class="attention-list">${cameraItems}${items.map(({ seat, status, timing }) => `<li><button class="attention-item" data-action="open-seat" data-id="${seat.id}"><span class="seat-chip ${esc(status)}">${esc(seat.code.split("-")[1])}</span><span><strong>${esc(seat.code)} · ${esc(timing.type === "release" ? "Final warning" : statusLabel(status))}</strong><small data-live-seat-time="${seat.id}">${esc(timingText(seat, true))}</small></span>${icon("chevron")}</button></li>`).join("")}</ul>` : `<div class="empty-inline">${icon("check")}<p>Nothing needs action right now.</p></div>`}</section>`;
 }
 
 function staffOverview() {
@@ -1199,7 +1216,7 @@ function reportsPage() {
 }
 function settingsPage() {
   const settings = state.settings || {};
-  return `${header("System settings", "Booking rules", "These live settings apply to every new reservation.")}<section class="panel"><form id="settings-form" class="settings-form"><fieldset><legend>Session timing</legend><label><span>Session duration <small>(minutes)</small></span><input name="session_duration_minutes" type="number" min="30" value="${esc(settings.session_duration_minutes)}" required /></label><label><span>Arrival window <small>(minutes)</small></span><input name="arrival_window_minutes" type="number" min="1" value="${esc(settings.arrival_window_minutes || 15)}" required /></label><label><span>Final release warning <small>(minutes)</small></span><input name="release_warning_minutes" type="number" min="1" value="${esc(settings.release_warning_minutes || 10)}" required /></label></fieldset><fieldset><legend>Almost free and extra time</legend><label><span>Reserve-next window <small>(last minutes of a session)</small></span><input name="session_warning_minutes" type="number" min="1" value="${esc(settings.session_warning_minutes || 15)}" required /></label><label><span>Add-time window <small>(last minutes of a session)</small></span><input name="extension_window_minutes" type="number" min="1" value="${esc(settings.extension_window_minutes || 10)}" required /></label><label><span>Maximum extra time <small>(minutes per booking)</small></span><input name="max_extension_minutes" type="number" min="0" value="${esc(settings.max_extension_minutes || 120)}" required /></label></fieldset><fieldset><legend>Library hours</legend><label>Opens<input name="library_open" type="time" value="${esc(settings.library_open)}" required /></label><label>Closes<input name="library_close" type="time" value="${esc(settings.library_close)}" required /></label></fieldset><button class="primary-button" type="submit">${icon("check")}Save settings</button></form></section>`;
+  return `${header("System settings", "Booking rules", "These live settings apply to every new reservation.")}<section class="panel"><form id="settings-form" class="settings-form"><fieldset><legend>Session timing</legend><label><span>Session duration <small>(minutes)</small></span><input name="session_duration_minutes" type="number" min="30" value="${esc(settings.session_duration_minutes)}" required /></label><label><span>Arrival window <small>(minutes)</small></span><input name="arrival_window_minutes" type="number" min="1" value="${esc(settings.arrival_window_minutes || 15)}" required /></label><label><span>Final release warning <small>(minutes)</small></span><input name="release_warning_minutes" type="number" min="1" value="${esc(settings.release_warning_minutes || 10)}" required /></label></fieldset><fieldset><legend>Almost free and extra time</legend><label><span>Reserve-next window <small>(last minutes of a session)</small></span><input name="session_warning_minutes" type="number" min="1" value="${esc(settings.session_warning_minutes || 15)}" required /></label><label><span>Add-time window <small>(last minutes of a session)</small></span><input name="extension_window_minutes" type="number" min="1" value="${esc(settings.extension_window_minutes || 10)}" required /></label><label><span>Maximum extra time <small>(minutes per booking)</small></span><input name="max_extension_minutes" type="number" min="0" value="${esc(settings.max_extension_minutes || 120)}" required /></label></fieldset><fieldset><legend>Camera checks</legend><label><span>Flag an empty checked-in seat after <small>(minutes)</small></span><input name="camera_absence_minutes" type="number" min="1" value="${esc(settings.camera_absence_minutes || 10)}" required /></label></fieldset><fieldset><legend>Library hours</legend><label>Opens<input name="library_open" type="time" value="${esc(settings.library_open)}" required /></label><label>Closes<input name="library_close" type="time" value="${esc(settings.library_close)}" required /></label></fieldset><button class="primary-button" type="submit">${icon("check")}Save settings</button></form></section>`;
 }
 
 function profilePage() {
@@ -1626,6 +1643,13 @@ setInterval(async () => {
     if (state.view !== "station") render();
   } catch {}
 }, 60000);
+setInterval(async () => {
+  if (!isStaff() || state.view !== "cameras") return;
+  try {
+    await loadData();
+    if (state.view === "cameras") render();
+  } catch {}
+}, 15000);
 
 (async () => {
   if (!localStorage.getItem("mubas_token")) return render();

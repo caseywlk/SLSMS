@@ -694,6 +694,8 @@ p { margin: 0; }
 .station-video { display: block; width: 100%; height: auto; }
 .station-stage:not(.live) .station-video { display: none; }
 .station-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* The drawing layer only exists over live video; otherwise it would cover the Start camera button. */
+.station-stage:not(.live) .station-overlay { display: none; }
 .station-stage.armed .station-overlay { cursor: crosshair; touch-action: none; }
 .station-stage.armed { box-shadow: 0 0 0 3px var(--gold); }
 .station-placeholder { display: grid; place-items: center; min-height: 280px; background: var(--surface-2); }
@@ -756,3 +758,27 @@ p { margin: 0; }
 .desk-next-seat > div { flex: 1; min-width: 160px; }
 .desk-next-seat strong { display: block; font-size: 15px; }
 .desk-next-seat small { display: block; color: var(--ink-3); font-size: 13px; }
+
+/* ---------- Camera seat verification ---------- */
+.seat-chip.alert { color: #fff; border-color: var(--red); background: var(--red); }
+.verify-panel { margin-bottom: 16px; }
+.verify-alerts { display: grid; gap: 10px; }
+.verify-alert { display: flex; align-items: flex-start; gap: 14px; padding: 16px; border: 1px solid #f0c1bd; border-left: 4px solid var(--red); border-radius: var(--radius); background: #fff6f5; }
+.verify-alert .seat-chip { width: 44px; height: 44px; border-radius: 11px; font-size: 13px; }
+.verify-alert-body { flex: 1; min-width: 0; }
+.verify-alert-body strong { display: block; font-size: 15.5px; }
+.verify-alert-body p { margin-top: 3px; color: var(--ink-2); font-size: 14px; line-height: 1.5; }
+.verify-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; color: var(--ink-3); font-size: 13px; }
+.verify-meta span { display: inline-flex; align-items: center; gap: 5px; }
+.verify-meta .ui-icon { width: 14px; height: 14px; }
+.verify-meta .verify-who { color: var(--ink); font-weight: 700; }
+.verify-alert > .secondary-button { flex: 0 0 auto; }
+.verify-pill { display: inline-flex; align-items: center; gap: 6px; min-height: 26px; padding: 0 10px; border-radius: 99px; font-size: 12.5px; font-weight: 700; }
+.verify-pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.verify-pill.confirmed { color: var(--seat-free-ink); background: var(--green-100); }
+.verify-pill.away { color: var(--gold-700); background: var(--gold-100); }
+.verify-pill.offline { color: var(--ink-2); background: #eceeea; }
+@media (max-width: 560px) {
+  .verify-alert { flex-wrap: wrap; }
+  .verify-alert > .secondary-button { width: 100%; }
+}

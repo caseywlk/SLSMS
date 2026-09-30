@@ -2,10 +2,10 @@
 // People are detected on the device with TensorFlow.js (COCO-SSD). Only seat codes and
 // occupied/free results are sent to the server — never images or video.
 
-const STATION_SCRIPTS = [
-  "https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js",
-  "https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js",
-];
+// Served from this site (TensorFlow.js 4.22.0, COCO-SSD 2.2.3 lite model, Apache-2.0) so detection
+// works on networks that block outside CDNs.
+const STATION_SCRIPTS = ["vendor/tf.min.js", "vendor/coco-ssd.min.js"];
+const STATION_MODEL_URL = "models/ssdlite_mobilenet_v2/model.json";
 const STATION_STORAGE_KEY = "mubas_camera_station";
 const DETECT_INTERVAL_MS = 800;
 const REPORT_INTERVAL_MS = 5000;
@@ -18,6 +18,7 @@ const station = {
   model: null,
   modelPromise: null,
   modelLoading: false,
+  starting: false,
   detecting: false,
   detectTimer: null,
   reportTimer: null,
@@ -73,7 +74,7 @@ async function loadStationModel() {
   if (!station.modelPromise) {
     station.modelPromise = (async () => {
       if (!window.cocoSsd) for (const src of STATION_SCRIPTS) await loadScript(src);
-      return window.cocoSsd.load({ base: "lite_mobilenet_v2" });
+      return window.cocoSsd.load({ base: "lite_mobilenet_v2", modelUrl: STATION_MODEL_URL });
     })();
   }
   try {
@@ -89,6 +90,7 @@ function cameraErrorMessage(error) {
   if (error?.name === "NotAllowedError") return "Camera permission was blocked. Allow camera access for this site in the browser settings, then try again.";
   if (error?.name === "NotFoundError") return "No camera was found on this device.";
   if (error?.name === "NotReadableError") return "The camera is being used by another app. Close it and try again.";
+  if (/failed to fetch|network|load failed/i.test(error?.message || "")) return "Could not download the detection model (about 20 MB). Check the phone’s internet connection, then press Start detection again.";
   return error?.message || "Something went wrong with the camera.";
 }
 
@@ -136,13 +138,13 @@ function stationPage() {
   return `${header(
     "Camera station",
     "Use this phone as a camera",
-    "Point the phone at a group of seats and mark each seat once. People are detected on this device; only seat codes with an occupied or free result are sent to the library system.",
+    "Point the phone at a group of seats and mark each seat once. The camera confirms that checked-in students are at their seats and free seats are empty; anything that doesn’t match appears under Camera checks.",
     `<button class="secondary-button" data-view="cameras">${icon("arrowLeft")}Back to cameras</button>`,
   )}<section class="station-layout"><div class="panel station-view"><div class="station-stage ${station.stream ? "live" : ""} ${station.armed ? "armed" : ""}"><video class="station-video" autoplay muted playsinline></video><canvas class="station-overlay" data-station-canvas></canvas>${
     station.stream
       ? ""
-      : `<div class="station-placeholder">${emptyState("camera", "Camera is off", "Start the camera, then draw a box around each seat the phone can see.", `<button class="primary-button large" data-action="station-camera">${icon("camera")}Start camera</button>`)}</div>`
-  }</div><div class="station-controls"><p class="station-status ${status.tone}" data-station-status>${esc(status.text)}</p><div class="station-buttons">${controls}</div></div></div><aside class="panel station-setup"><h2>Setup</h2><label class="station-field">Camera name<input data-station-name maxlength="100" value="${esc(station.cameraName)}" placeholder="e.g. Ground floor west" /></label><div class="station-add"><label class="station-field">Seat code<input data-station-seat list="station-seat-codes" autocomplete="off" placeholder="e.g. GF-001" value="${esc(station.drawSeat)}" /></label><button class="${station.armed ? "primary-button" : "secondary-button"}" data-action="station-draw" ${station.stream ? "" : "disabled"}>${icon("grid")}${station.armed ? "Cancel" : "Draw zone"}</button></div><datalist id="station-seat-codes">${seatOptions}</datalist><p class="station-hint">Type a seat code, press <b>Draw zone</b>, then drag a box over that seat on the video. Repeat for every seat in view.</p><h3 class="zone-heading">Seat zones <span>${station.zones.length}</span></h3>${station.zones.length ? `<ul class="zone-list">${zones}</ul>` : '<p class="empty-result">No seat zones yet.</p>'}${note("shield", "Privacy", "<p>Video never leaves this phone. Reservations stay protected: cameras only update seats that nobody has booked.</p>")}</aside></section>`;
+      : `<div class="station-placeholder">${emptyState("camera", "Camera is off", "Start the camera, then draw a box around each seat the phone can see.", `<button class="primary-button large" data-action="station-camera" ${station.starting ? "disabled" : ""}>${icon("camera")}${station.starting ? "Waiting for camera permission…" : "Start camera"}</button>`)}</div>`
+  }</div><div class="station-controls"><p class="station-status ${status.tone}" data-station-status>${esc(status.text)}</p><div class="station-buttons">${controls}</div></div></div><aside class="panel station-setup"><h2>Setup</h2><label class="station-field">Camera name<input data-station-name maxlength="100" value="${esc(station.cameraName)}" placeholder="e.g. Ground floor west" /></label><div class="station-add"><label class="station-field">Seat code<input data-station-seat list="station-seat-codes" autocomplete="off" placeholder="e.g. GF-001" value="${esc(station.drawSeat)}" /></label><button class="${station.armed ? "primary-button" : "secondary-button"}" data-action="station-draw" ${station.stream ? "" : "disabled"}>${icon("grid")}${station.armed ? "Cancel" : "Draw zone"}</button></div><datalist id="station-seat-codes">${seatOptions}</datalist><p class="station-hint">Type a seat code, press <b>Draw zone</b>, then drag a box over that seat on the video. Repeat for every seat in view.</p><h3 class="zone-heading">Seat zones <span>${station.zones.length}</span></h3>${station.zones.length ? `<ul class="zone-list">${zones}</ul>` : '<p class="empty-result">No seat zones yet.</p>'}${note("shield", "Privacy", "<p>Video never leaves this phone. The camera only confirms who is seated — it never changes bookings or seat status.</p>")}</aside></section>`;
 }
 
 function updateStationUi() {
@@ -204,10 +206,20 @@ async function requestWakeLock() {
 
 async function startStationCamera() {
   if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser cannot open the camera. Use Chrome or Safari on the https:// site address.");
-  station.stream = await navigator.mediaDevices.getUserMedia({
-    video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
-    audio: false,
-  });
+  if (station.starting) return;
+  station.starting = true;
+  render();
+  // The permission prompt can be missed, or never shown inside in-app browsers (WhatsApp, Facebook).
+  const hint = setTimeout(() => toast("Allow camera access in the browser prompt. If no prompt appeared, open the site directly in Chrome or Safari.", "info"), 10000);
+  try {
+    station.stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      audio: false,
+    });
+  } finally {
+    clearTimeout(hint);
+    station.starting = false;
+  }
   await requestWakeLock();
   render();
 }

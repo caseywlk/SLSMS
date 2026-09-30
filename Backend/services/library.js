@@ -9,6 +9,7 @@ const defaults = {
   session_warning_minutes: '15',
   extension_window_minutes: '10',
   max_extension_minutes: '120',
+  camera_absence_minutes: '10',
   library_open: '07:00',
   library_close: '22:00',
   allow_weekend_bookings: 'true',
@@ -32,7 +33,9 @@ function bookingRules(config) {
     sessionWarning: minutes(config.session_warning_minutes, 15),
     // In the final minutes of a session with nobody queued, the student may add time up to this total.
     extensionWindow: minutes(config.extension_window_minutes, 10),
-    maxExtension: minutes(config.max_extension_minutes, 120)
+    maxExtension: minutes(config.max_extension_minutes, 120),
+    // How long a checked-in student may be away from their seat before the camera check flags it.
+    cameraAbsence: minutes(config.camera_absence_minutes, 10)
   };
 }
 
@@ -150,6 +153,9 @@ async function bootstrapDatabase() {
   // One-time move of the almost-free window from the old 20-minute default to 15, matching "reserve next".
   const [migration] = await db.query("INSERT IGNORE INTO system_settings (setting_key, setting_value) VALUES ('migration_reserve_next', 'done')");
   if (migration.affectedRows) await db.query("UPDATE system_settings SET setting_value = '15' WHERE setting_key = 'session_warning_minutes' AND setting_value = '20'");
+  await db.query('CREATE TABLE IF NOT EXISTS camera_seat_state (seat_id INT NOT NULL PRIMARY KEY, camera_name VARCHAR(100) NOT NULL, is_occupied TINYINT(1) NOT NULL, confidence DECIMAL(5,4) NULL, state_since DATETIME NOT NULL, last_seen DATETIME NOT NULL, CONSTRAINT fk_camera_seat_state_seat FOREIGN KEY (seat_id) REFERENCES seats(seat_id) ON DELETE CASCADE)');
+  // Cameras used to mark unbooked seats occupied; seat status now comes from bookings only, so undo any leftovers.
+  await db.query("UPDATE seats s SET s.status = 'available' WHERE s.status IN ('occupied', 'almostfree', 'booked') AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.seat_id = s.seat_id AND b.status IN ('upcoming', 'active'))");
   for (const [key, value] of Object.entries(defaults)) await db.query('INSERT IGNORE INTO system_settings (setting_key, setting_value) VALUES (?, ?)', [key, value]);
   await syncFloorPlanSeats();
   // Hosted databases must supply their own starting passwords; the demo defaults only apply to a local database.

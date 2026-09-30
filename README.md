@@ -18,13 +18,17 @@ The interactive floor-plan view contains 618 individually selectable positions. 
 - Reception staff can search for a student by registration number, name, or email, reserve a seat on their behalf, and complete the check-in or check-out.
 - Students can enable an optional Pomodoro focus timer in **My profile**. It provides in-app focus and break alerts only after staff have checked the student in.
 
-## Camera occupancy integration
+## Camera seat verification
 
-The system includes a secure camera-observation receiver and a staff-only **Cameras** page. It is ready to receive results from a calibrated camera/vision detector; it does not use or store video, faces, or student identities.
+Cameras confirm, they never change anything. A staff member can turn a phone into a camera from **Cameras → Use this phone as a camera**: point it at a group of seats, draw a box over each seat once, and start detection. People are detected on the phone itself; only seat codes with an occupied/free result are sent, never images or video.
 
-1. Add a private `CAMERA_INGEST_KEY` value to `Backend/.env`, then restart the backend.
-2. Configure the detector to send the seat codes it can see, rather than personal information.
-3. Send requests to `POST /api/camera/observations` with header `x-camera-key: <your key>`:
+The **Cameras** page compares each covered seat with its booking:
+
+- Confirmed: a checked-in student is at their seat, or a free seat is empty.
+- Needs checking: someone is sitting at a seat with no booking, at a reserved seat that is not checked in yet, or at an out-of-service seat; or a checked-in student has been away longer than the limit in **Settings → Camera checks** (10 minutes by default).
+- Camera offline: no report from that camera for 3 minutes.
+
+Nothing is released or changed automatically; librarians decide what to do. External detectors can also post results to `POST /api/camera/observations` with the header `x-camera-key` set to the `CAMERA_INGEST_KEY` environment variable:
 
 ```json
 {
@@ -35,8 +39,6 @@ The system includes a secure camera-observation receiver and a staff-only **Came
   ]
 }
 ```
-
-Camera reports update unreserved seats between **Available** and **Occupied**. They never check a student in, check a student out, or release an existing reservation, so a missed camera detection cannot bypass reception controls.
 
 ## Run it
 
