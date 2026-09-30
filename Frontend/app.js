@@ -1096,7 +1096,7 @@ function camerasPage() {
   const confirmedList = others.length
     ? `<section class="panel table-panel"><div class="panel-head"><div><h2>All covered seats</h2><p>Updated every few seconds while a camera is running.</p></div></div><div class="wide-table"><div class="table-head"><span>Seat</span><span>Camera check</span><span>Booked student</span><span>Camera</span></div>${others.map((seat) => `<div><span><strong>${esc(seat.seatCode)}</strong><small>${floorLabel(seat.floor)}</small></span><span><span class="verify-pill ${CAMERA_CHECKS[seat.check].tone}">${CAMERA_CHECKS[seat.check].title}${seat.check === "checked_in_away" ? ` · ${formatDuration(seat.seconds)}` : ""}</span></span><span>${seat.studentName ? esc(seat.studentName) : '<span class="muted-text">—</span>'}</span><span>${esc(seat.cameraName)}<small>${seat.result === "offline" ? `Last report ${formatDate(seat.lastSeen)}` : ""}</small></span></div>`).join("")}</div></section>`
     : "";
-  return `${header("Camera checks", "Seat verification", `Cameras confirm that checked-in students are at their seats and that free seats are really free. They never change bookings or seat status — anything that doesn’t match is listed here for you to check.`, `<button class="primary-button" data-view="station">${icon("camera")}Use this phone as a camera</button><button class="secondary-button" data-view="seats">${icon("map")}Open floor plans</button>`)}${stats([
+  return `${header("Camera checks", "Seat verification", `Cameras confirm that checked-in students are at their seats and that free seats are really free. They never change bookings or seat status — anything that doesn’t match is listed here for you to check.`, `<button class="primary-button" data-view="station">${icon("camera")}${station.stream ? "Camera running · open" : "Use this phone as a camera"}</button><button class="secondary-button" data-view="seats">${icon("map")}Open floor plans</button>`)}${stats([
     ["Confirmed", summary.confirmed, "Camera matches the booking", "green", "check"],
     ["Need checking", summary.alerts, "Camera and booking disagree", "red", "alert"],
     ["Briefly away", summary.away, `Flagged after ${absenceMinutes} min`, "gold", "clock"],
@@ -1245,7 +1245,7 @@ function pomodoroPage() {
 }
 
 function render() {
-  if (!state.user || state.view !== "station") stopStation();
+  if (!state.user) stopStation();
   if (!state.user) return authPage();
   let page;
   if (state.user.role === "student")
@@ -1284,7 +1284,7 @@ function render() {
       }[state.view] || adminOverview
     )();
   shell(page);
-  if (state.view === "station") mountStation();
+  placeStationVideo();
   if (state.view === "pomodoro") updateTimerDisplay();
   if (state.view === "desk" && !state.deskStudent && window.innerWidth > 820)
     document.querySelector("#desk-search-form input")?.focus();
@@ -1423,6 +1423,7 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "logout") {
     clearInterval(pomodoroInterval);
+    stopStation({ forget: true });
     localStorage.removeItem("mubas_token");
     state.user = null;
     state.view = "login";
