@@ -6,7 +6,7 @@ const { audit, createImmediateBooking, notify, settings } = require('../services
 
 const router = express.Router();
 const seatFields = 'seat_id AS id, seat_code AS code, section, floor, has_socket AS socket, seat_type AS type, layout_zone AS zone, layout_style AS layoutStyle, layout_row AS layoutRow, layout_side AS layoutSide, layout_position AS layoutPosition, status';
-const bookingFields = 'b.booking_id AS id, b.seat_id AS seatId, b.created_at AS createdAt, b.session_start AS sessionStart, b.session_end AS sessionEnd, b.status, b.checkin_warning_sent AS checkinWarningSent, s.seat_code AS seatCode, s.section, s.floor, u.user_id AS studentId, u.student_id AS registrationNumber, u.full_name AS studentName, u.email AS studentEmail';
+const bookingFields = "b.booking_id AS id, b.seat_id AS seatId, b.created_at AS createdAt, b.session_start AS sessionStart, b.session_end AS sessionEnd, b.status, b.checkin_warning_sent AS checkinWarningSent, COALESCE(b.hold_from, b.created_at) AS holdFrom, b.extended_minutes AS extendedMinutes, EXISTS (SELECT 1 FROM bookings n WHERE n.seat_id = b.seat_id AND n.status = 'upcoming' AND n.booking_id <> b.booking_id) AS nextBooked, s.seat_code AS seatCode, s.section, s.floor, u.user_id AS studentId, u.student_id AS registrationNumber, u.full_name AS studentName, u.email AS studentEmail";
 
 router.get('/seats', verifyToken, requireRole('librarian', 'admin'), async (req, res, next) => {
   try {
@@ -35,8 +35,9 @@ router.get('/students', verifyToken, requireRole('librarian', 'admin'), async (r
 
 router.get('/students/:id/booking', verifyToken, requireRole('librarian', 'admin'), async (req, res, next) => {
   try {
-    const [rows] = await db.query(`SELECT ${bookingFields} FROM bookings b JOIN seats s ON s.seat_id = b.seat_id JOIN users u ON u.user_id = b.user_id WHERE b.user_id = ? AND b.status IN ('upcoming', 'active') ORDER BY b.session_start DESC LIMIT 1`, [req.params.id]);
-    res.json({ booking: rows[0] || null });
+    const [rows] = await db.query(`SELECT ${bookingFields} FROM bookings b JOIN seats s ON s.seat_id = b.seat_id JOIN users u ON u.user_id = b.user_id WHERE b.user_id = ? AND b.status IN ('upcoming', 'active') ORDER BY b.status = 'active' DESC, b.session_start DESC`, [req.params.id]);
+    // A student moving seats has a checked-in session plus the seat they are moving to.
+    res.json({ booking: rows[0] || null, nextBooking: rows[0]?.status === 'active' ? rows.find((row) => row.status === 'upcoming') || null : null });
   } catch (error) { next(error); }
 });
 

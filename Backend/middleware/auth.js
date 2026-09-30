@@ -36,4 +36,4 @@ const requireRole = (...roles) => {
   };
 };
 
-module.exports = { verifyToken, requireRole };
+module.exports = { verifyToken, requireRole, normaliseRole };

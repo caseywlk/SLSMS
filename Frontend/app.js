@@ -227,7 +227,9 @@ const state = {
     sessionDuration: 120,
     arrivalWindow: 15,
     releaseWarning: 10,
-    sessionWarning: 20,
+    sessionWarning: 15,
+    extensionWindow: 10,
+    maxExtension: 120,
   },
   selectedSeat: null,
   selectedFloor: 1,
@@ -308,7 +310,12 @@ const statusLabel = (status) =>
     .replace(/_/g, " ")
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 const activeBooking = () =>
-  state.bookings.find((item) => ["upcoming", "active"].includes(item.status));
+  state.bookings.find((item) => item.status === "active") ||
+  state.bookings.find((item) => item.status === "upcoming");
+const nextSeatBooking = () =>
+  activeBooking()?.status === "active"
+    ? state.bookings.find((item) => item.status === "upcoming")
+    : null;
 const isStaff = () => ["librarian", "admin"].includes(state.user?.role);
 const rules = () => state.bookingRules;
 const formatTimer = (seconds) =>
@@ -337,7 +344,7 @@ const formatCountdown = (seconds) => {
 
 function seatTiming(seat) {
   if (seat.bookingStatus === "upcoming" && seat.bookingCreatedAt) {
-    const bookedAt = dateValue(seat.bookingCreatedAt);
+    const bookedAt = dateValue(seat.bookingHoldFrom || seat.bookingCreatedAt);
     const warningAt = new Date(
       bookedAt.getTime() + rules().arrivalWindow * 60000,
     );
@@ -370,13 +377,63 @@ function seatTiming(seat) {
 
 function displaySeatStatus(seat) {
   const timing = seatTiming(seat);
-  if (
-    seat.status === "occupied" &&
-    timing?.type === "session" &&
-    timing.seconds <= rules().sessionWarning * 60
-  )
-    return "almostfree";
+  const ending =
+    timing?.type === "session" && timing.seconds <= rules().sessionWarning * 60;
+  // In the almost-free window another student may reserve the seat next; once they do, it shows as reserved.
+  if (seat.status === "almostfree" || (seat.status === "occupied" && ending))
+    return Number(seat.hasNextBooking) ? "booked" : "almostfree";
   return seat.status;
+}
+
+const isWaitingForSeat = (booking) =>
+  booking?.status === "upcoming" &&
+  booking.holdFrom &&
+  dateValue(booking.holdFrom).getTime() > Date.now();
+const bookingTimeText = (booking) =>
+  isWaitingForSeat(booking)
+    ? `Seat frees in ${formatCountdown(secondsRemaining(booking.holdFrom))}`
+    : booking.status === "upcoming"
+      ? timingText(
+          { bookingStatus: "upcoming", bookingCreatedAt: booking.createdAt, bookingHoldFrom: booking.holdFrom },
+          true,
+        )
+      : `${formatCountdown(secondsRemaining(booking.sessionEnd))} left in session`;
+const formatMinutes = (minutes) =>
+  minutes < 60 ? `${minutes} min` : `${Number.isInteger(minutes / 60) ? minutes / 60 : (minutes / 60).toFixed(1)} h`;
+
+// "Add more time" controls for a checked-in session, shown in its final minutes when nobody is queued.
+const inFinalWindow = (booking) => {
+  const secondsLeft = secondsRemaining(booking.sessionEnd);
+  return secondsLeft > 0 && secondsLeft <= rules().extensionWindow * 60;
+};
+// A checked-in student whose seat is reserved next may book another seat in the final minutes.
+const canMoveSeat = (booking, hasNextSeat) =>
+  booking?.status === "active" && Number(booking.nextBooked) && inFinalWindow(booking) && !hasNextSeat;
+
+function extendPanel(booking, hasNextSeat = false) {
+  if (booking?.status !== "active") return "";
+  return `<div data-extend-mode="${inFinalWindow(booking) ? "window" : "before"}">${extendPanelBody(booking, hasNextSeat)}</div>`;
+}
+
+function extendPanelBody(booking, hasNextSeat) {
+  const allowance = rules().maxExtension - Number(booking.extendedMinutes || 0);
+  const inWindow = inFinalWindow(booking);
+  if (Number(booking.nextBooked)) {
+    if (hasNextSeat) return "";
+    if (!inWindow)
+      return note("alert", "Seat reserved next", `<p>Another student has reserved this seat for when this session ends, so it can’t be extended. In the last ${rules().extensionWindow} minutes you can book another available seat to keep studying.</p>`, "warning");
+    const moveButton = isStaff()
+      ? `<button class="primary-button" data-action="desk-choose-seat">${icon("map")}Move to another seat</button>`
+      : `<button class="primary-button" data-view="seats">${icon("map")}Find another seat</button>`;
+    return `<div class="extend-panel move"><div><strong>${icon("alert")}Seat reserved next</strong><p>Another student has reserved this seat. Book another available seat to keep studying — it’s held from when this session ends.</p></div><div class="extend-options">${moveButton}</div></div>`;
+  }
+  if (allowance <= 0)
+    return note("clock", "Maximum extra time used", `<p>This session already has the full ${formatMinutes(rules().maxExtension)} of extra time.</p>`);
+  if (!inWindow)
+    return `<p class="extend-hint">${icon("clock")}In the last ${rules().extensionWindow} minutes you can add up to ${formatMinutes(allowance)} more, if nobody reserves this seat next.</p>`;
+  const options = [30, 60, 90, 120].filter((minutes) => minutes <= allowance);
+  if (!options.length || options[options.length - 1] < allowance) options.push(allowance);
+  return `<div class="extend-panel"><div><strong>${icon("clock")}Need more time?</strong><p>Nobody has reserved this seat next. Add up to ${formatMinutes(allowance)}.</p></div><div class="extend-options">${options.map((minutes) => `<button class="secondary-button" data-action="extend-session" data-id="${booking.id}" data-minutes="${minutes}">+ ${formatMinutes(minutes)}</button>`).join("")}</div></div>`;
 }
 
 function timingText(seat, detailed = false) {
@@ -463,6 +520,16 @@ function togglePomodoro() {
 }
 
 function updateSeatTimers() {
+  // Redraw when a session enters (or leaves) its add-time window, so the buttons appear on time.
+  const extendTarget =
+    state.view === "overview" ? activeBooking() : state.view === "desk" ? state.deskBooking : null;
+  const shownMode = document.querySelector("[data-extend-mode]")?.dataset.extendMode;
+  if (
+    extendTarget?.status === "active" &&
+    shownMode &&
+    shownMode !== (inFinalWindow(extendTarget) ? "window" : "before")
+  )
+    return render();
   document.querySelectorAll("[data-seat-timer]").forEach((element) => {
     const seat = state.seats.find(
       (item) => Number(item.id) === Number(element.dataset.seatTimer),
@@ -515,7 +582,7 @@ function updateSeatTimers() {
           ? timingText(
               {
                 bookingStatus: "upcoming",
-                bookingCreatedAt: current.createdAt,
+                bookingCreatedAt: current.createdAt, bookingHoldFrom: current.holdFrom,
               },
               true,
             )
@@ -526,13 +593,7 @@ function updateSeatTimers() {
       (item) => Number(item.id) === Number(element.dataset.bookingTime),
     );
     if (!booking) return;
-    element.textContent =
-      booking.status === "upcoming"
-        ? timingText(
-            { bookingStatus: "upcoming", bookingCreatedAt: booking.createdAt },
-            true,
-          )
-        : `${formatCountdown(secondsRemaining(booking.sessionEnd))} left in session`;
+    element.textContent = bookingTimeText(booking);
   });
 }
 
@@ -582,6 +643,7 @@ const VIEW_TITLES = {
   profile: "My profile",
   desk: "Reception desk",
   cameras: "Cameras",
+  station: "Camera station",
   users: "Users",
   reports: "Reports",
   settings: "Settings",
@@ -632,10 +694,17 @@ const note = (iconName, title, text, tone = "") =>
   `<div class="note ${tone}">${icon(iconName)}<div><strong>${title}</strong>${text}</div></div>`;
 
 function bookingClock(booking) {
+  if (isWaitingForSeat(booking))
+    return {
+      seconds: secondsRemaining(booking.holdFrom),
+      total: rules().sessionWarning * 60,
+      label: "until seat frees",
+      tone: "checkin",
+    };
   if (booking.status === "upcoming") {
     const timing = seatTiming({
       bookingStatus: "upcoming",
-      bookingCreatedAt: booking.createdAt,
+      bookingCreatedAt: booking.createdAt, bookingHoldFrom: booking.holdFrom,
     });
     const checkin = timing.type === "checkin";
     return {
@@ -673,7 +742,8 @@ function authPage() {
 }
 
 function nav(view, label, iconName, badge = 0) {
-  return `<button class="nav-item ${state.view === view ? "active" : ""}" data-view="${view}" ${state.view === view ? 'aria-current="page"' : ""}>${icon(iconName)}<span>${label}</span>${badge ? `<em class="nav-badge">${badge}</em>` : ""}</button>`;
+  const active = state.view === view || (view === "cameras" && state.view === "station");
+  return `<button class="nav-item ${active ? "active" : ""}" data-view="${view}" ${active ? 'aria-current="page"' : ""}>${icon(iconName)}<span>${label}</span>${badge ? `<em class="nav-badge">${badge}</em>` : ""}</button>`;
 }
 function navGroup(title, items) {
   return `<div class="nav-group"><p class="sidebar-label">${title}</p><nav class="nav-list">${items.join("")}</nav></div>`;
@@ -745,6 +815,14 @@ function planZone(definition, seats) {
   return `<section class="plan-zone ${style} ${definition.computer ? "computer-zone" : ""}" style="--x:${definition.x}%;--y:${definition.y}%;--w:${definition.w}%;--h:${definition.h}%;--row-count:${rows}"><div class="zone-title">${esc(definition.label)} <span>${seats.length}</span></div><div class="zone-rows">${seatingRows(seats, style)}</div></section>`;
 }
 
+function movePolicy(booking) {
+  return note("clock", "Move to this seat", `<p>Your seat is reserved by someone else next. This seat is held for you from when your session ends (${formatDate(booking.sessionEnd)}). Check in at reception within ${rules().arrivalWindow} minutes — that ends your current session.</p>`);
+}
+
+function reserveNextPolicy(seat) {
+  return note("clock", "Reserve next", `<p>This session ends at ${formatDate(seat.sessionEnd)}. Your ${rules().arrivalWindow}-minute check-in window starts when the seat frees, so you won’t lose time waiting.</p>`);
+}
+
 function reservationPolicy() {
   return note(
     "info",
@@ -758,9 +836,18 @@ function seatInspector() {
   if (!seat)
     return `<aside class="seat-inspector empty-inspector"><div class="empty-icon">${icon("seat")}</div><h2>${state.deskMode ? "Choose a seat" : "Select a position"}</h2><p>${state.deskMode ? `Pick a green position on the map for ${esc(state.deskStudent?.fullName || "the student")}.` : "Click any cubicle or computer station on the map to see its live status and details."}</p></aside>`;
   const status = displaySeatStatus(seat);
-  const canReserve = state.user.role === "student" && status === "available";
+  const reservable = status === "available" || status === "almostfree";
+  const myBooking = state.user.role === "student" ? activeBooking() : null;
+  const moving = canMoveSeat(myBooking, Boolean(nextSeatBooking()));
+  const canReserve =
+    state.user.role === "student" && reservable && (!myBooking || moving) && myBooking?.seatId !== seat.id;
   const canDeskReserve =
-    state.deskMode && isStaff() && status === "available" && state.deskStudent;
+    state.deskMode && isStaff() && reservable && state.deskStudent;
+  const reserveLabel = moving
+    ? `Move to ${esc(seat.code)}`
+    : status === "almostfree"
+      ? `Reserve ${esc(seat.code)} next`
+      : `Reserve ${esc(seat.code)} now`;
   const kind = seat.type === "computer" ? "Computer station" : "Study cubicle";
   const details = [
     ["Floor", floorLabel(seat.floor)],
@@ -769,7 +856,7 @@ function seatInspector() {
     ["Type", kind],
     ...(seatTiming(seat) ? [["Live timer", timingText(seat, true)]] : []),
   ];
-  return `<aside class="seat-inspector"><div class="inspector-top"><div class="seat-id-badge ${esc(status)} ${seat.type === "computer" ? "computer-station" : ""}">${icon(seat.type === "computer" ? "monitor" : "seat")}${esc(seat.code)}</div><span class="status-pill ${esc(status)}">${esc(statusLabel(status))}</span></div><h2>${kind}</h2><dl>${details.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd ${label === "Live timer" ? `data-live-seat-time="${seat.id}"` : ""}>${esc(value)}</dd></div>`).join("")}</dl>${canReserve ? `${reservationPolicy()}<form id="reserve-form" class="reserve-form"><button class="primary-button full-width large" type="submit">${icon("check")}Reserve ${esc(seat.code)} now</button></form>` : ""}${canDeskReserve ? `<div class="desk-student-chip"><span class="user-avatar small">${esc(initials(state.deskStudent.fullName))}</span><span><strong>${esc(state.deskStudent.fullName)}</strong><small>${esc(state.deskStudent.registrationNumber || state.deskStudent.email)}</small></span></div><form id="desk-reserve-form" class="reserve-form"><button class="primary-button full-width large" type="submit">${icon("check")}Reserve ${esc(seat.code)} for student</button></form>` : ""}${state.user.role === "student" && !canReserve ? '<p class="inspector-note">Only available positions can be reserved. Choose a green cubicle or computer station.</p>' : ""}${isStaff() && !state.deskMode && status !== "available" && status !== "out_of_service" ? `<button class="danger-button full-width" data-action="release-seat" data-id="${seat.id}">Release reservation</button>` : ""}${isStaff() && !state.deskMode && status === "available" ? `<button class="secondary-button full-width" data-action="disable-seat" data-id="${seat.id}">Mark out of service</button>` : ""}${isStaff() && !state.deskMode && status === "out_of_service" ? `<button class="primary-button full-width" data-action="enable-seat" data-id="${seat.id}">Return to service</button>` : ""}</aside>`;
+  return `<aside class="seat-inspector"><div class="inspector-top"><div class="seat-id-badge ${esc(status)} ${seat.type === "computer" ? "computer-station" : ""}">${icon(seat.type === "computer" ? "monitor" : "seat")}${esc(seat.code)}</div><span class="status-pill ${esc(status)}">${esc(statusLabel(status))}</span></div><h2>${kind}</h2><dl>${details.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd ${label === "Live timer" ? `data-live-seat-time="${seat.id}"` : ""}>${esc(value)}</dd></div>`).join("")}</dl>${canReserve ? `${moving ? movePolicy(myBooking) : status === "almostfree" ? reserveNextPolicy(seat) : reservationPolicy()}<form id="reserve-form" class="reserve-form"><button class="primary-button full-width large" type="submit">${icon("check")}${reserveLabel}</button></form>` : ""}${canDeskReserve ? `<div class="desk-student-chip"><span class="user-avatar small">${esc(initials(state.deskStudent.fullName))}</span><span><strong>${esc(state.deskStudent.fullName)}</strong><small>${esc(state.deskStudent.registrationNumber || state.deskStudent.email)}</small></span></div>${status === "almostfree" ? reserveNextPolicy(seat) : ""}<form id="desk-reserve-form" class="reserve-form"><button class="primary-button full-width large" type="submit">${icon("check")}${status === "almostfree" ? `Reserve ${esc(seat.code)} next for student` : `Reserve ${esc(seat.code)} for student`}</button></form>` : ""}${state.user.role === "student" && !canReserve ? `<p class="inspector-note">${myBooking?.seatId === seat.id ? "This is your seat." : myBooking && reservable ? "You already have a reservation. If someone reserves your seat next, you can book another seat in your last " + rules().extensionWindow + " minutes." : status === "booked" && Number(seat.hasNextBooking) ? "Another student has already reserved this seat next." : "Only available or almost-free positions can be reserved. Choose a green or yellow seat."}</p>` : ""}${isStaff() && !state.deskMode && status !== "available" && status !== "out_of_service" ? `<button class="danger-button full-width" data-action="release-seat" data-id="${seat.id}">Release reservation</button>` : ""}${isStaff() && !state.deskMode && status === "available" ? `<button class="secondary-button full-width" data-action="disable-seat" data-id="${seat.id}">Mark out of service</button>` : ""}${isStaff() && !state.deskMode && status === "out_of_service" ? `<button class="primary-button full-width" data-action="enable-seat" data-id="${seat.id}">Return to service</button>` : ""}</aside>`;
 }
 
 function liveSeatTimers(seats) {
@@ -812,8 +899,10 @@ function seatsPage() {
 }
 
 function upcomingMessage(booking) {
+  if (isWaitingForSeat(booking))
+    return note("clock", "Reserved next — the seat is still in use", `<p>The current session ends at ${formatDate(booking.holdFrom)}. Go to the reception desk then; your ${rules().arrivalWindow}-minute check-in window starts when the seat frees.</p>`, "warning");
   const warningAt = new Date(
-    dateValue(booking.createdAt).getTime() + rules().arrivalWindow * 60000,
+    dateValue(booking.holdFrom || booking.createdAt).getTime() + rules().arrivalWindow * 60000,
   );
   const releaseAt = new Date(
     warningAt.getTime() + rules().releaseWarning * 60000,
@@ -829,11 +918,17 @@ function upcomingMessage(booking) {
 
 function bookingHero(current) {
   const upcoming = current.status === "upcoming";
-  const meta = [current.section, floorLabel(current.floor)]
+  const meta = [...new Set([current.section, floorLabel(current.floor)])]
     .filter(Boolean)
     .map(esc)
     .join(" · ");
-  const facts = upcoming
+  const waiting = isWaitingForSeat(current);
+  const facts = waiting
+    ? [
+        ["Seat frees at", formatDate(current.holdFrom)],
+        ["Study session", `${rules().sessionDuration} minutes after check-in`],
+      ]
+    : upcoming
     ? [
         ["Reserved at", formatDate(current.createdAt)],
         ["Study session", `${rules().sessionDuration} minutes after check-in`],
@@ -842,7 +937,11 @@ function bookingHero(current) {
         ["Session started", formatDate(current.sessionStart)],
         ["Session ends", formatDate(current.sessionEnd)],
       ];
-  return `<section class="booking-hero"><div class="booking-hero-clock">${ringMarkup(bookingClock(current))}</div><div class="booking-hero-body"><div class="booking-hero-top"><div><p class="page-eyebrow">${upcoming ? "Reserved · awaiting check-in" : "Checked in · session running"}</p><h2>${esc(current.seatCode)}</h2><p class="booking-meta">${meta}</p></div><span class="status-pill ${upcoming ? "booked" : "occupied"}">${statusLabel(current.status)}</span></div><dl class="booking-facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>${upcoming ? upcomingMessage(current) : note("check", "Checked in by library staff", "<p>When you leave, ask reception to check you out. Your seat returns to the map automatically when the session ends.</p>", "success")}<div class="booking-actions">${upcoming ? `<button class="secondary-button" data-action="cancel" data-id="${current.id}">Cancel reservation</button>` : `<button class="primary-button" data-view="pomodoro">${icon("timer")}Open focus timer</button>`}<button class="secondary-button" data-action="open-floor" data-id="${current.floor}">${icon("map")}View on map</button></div></div></section>`;
+  return `<section class="booking-hero"><div class="booking-hero-clock">${ringMarkup(bookingClock(current))}</div><div class="booking-hero-body"><div class="booking-hero-top"><div><p class="page-eyebrow">${waiting ? "Reserved next · waiting for the seat" : upcoming ? "Reserved · awaiting check-in" : "Checked in · session running"}</p><h2>${esc(current.seatCode)}</h2><p class="booking-meta">${meta}</p></div><span class="status-pill ${upcoming ? "booked" : "occupied"}">${statusLabel(current.status)}</span></div><dl class="booking-facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>${upcoming ? upcomingMessage(current) : note("check", "Checked in by library staff", "<p>When you leave, ask reception to check you out. Your seat returns to the map automatically when the session ends.</p>", "success")}${extendPanel(current, Boolean(nextSeatBooking()))}<div class="booking-actions">${upcoming ? `<button class="secondary-button" data-action="cancel" data-id="${current.id}">Cancel reservation</button>` : `<button class="primary-button" data-view="pomodoro">${icon("timer")}Open focus timer</button>`}<button class="secondary-button" data-action="open-floor" data-id="${current.floor}">${icon("map")}View on map</button></div></div></section>`;
+}
+
+function nextSeatCard(booking) {
+  return `<section class="panel next-seat"><div class="next-seat-head"><span class="seat-chip booked">${icon("seat")}</span><div><p class="page-eyebrow">Your next seat</p><h2>${esc(booking.seatCode)}</h2><p>${floorLabel(booking.floor)} · held from ${formatDate(booking.holdFrom)}</p></div><button class="text-button danger" data-action="cancel" data-id="${booking.id}">Cancel</button></div>${note("desk", "Move at the reception desk", `<p>When your current session ends, go to reception and check in to ${esc(booking.seatCode)} within ${rules().arrivalWindow} minutes. You can also move earlier — checking in ends your current session.</p>`)}</section>`;
 }
 
 function floorCards() {
@@ -888,21 +987,15 @@ function studentOverview() {
         "clock",
       ],
     ],
-  )}${hero}<div class="section-title"><h2>Seat availability</h2><p>Open a floor to see its live map.</p></div>${floorCards()}`;
+  )}${hero}${nextSeatBooking() ? nextSeatCard(nextSeatBooking()) : ""}<div class="section-title"><h2>Seat availability</h2><p>Open a floor to see its live map.</p></div>${floorCards()}`;
 }
 
 function bookingPage() {
   const rows = state.bookings
     .map((item) => {
-      const timing =
-        item.status === "upcoming"
-          ? timingText(
-              { bookingStatus: "upcoming", bookingCreatedAt: item.createdAt },
-              true,
-            )
-          : item.status === "active"
-            ? `${formatCountdown(secondsRemaining(item.sessionEnd))} left in session`
-            : formatDate(item.sessionStart);
+      const timing = ["upcoming", "active"].includes(item.status)
+        ? bookingTimeText(item)
+        : formatDate(item.sessionStart);
       return `<div><span class="cell-seat"><span class="seat-chip ${item.status === "active" ? "occupied" : item.status === "upcoming" ? "booked" : "muted"}">${icon("seat")}</span><span><strong>${esc(item.seatCode)}</strong><small>${floorLabel(item.floor)}</small></span></span><span ${["upcoming", "active"].includes(item.status) ? `data-booking-time="${item.id}"` : ""}>${esc(timing)}</span><span><span class="status-pill ${esc(item.status)}">${statusLabel(item.status)}</span></span><span>${item.status === "upcoming" ? `<button class="text-button danger" data-action="cancel" data-id="${item.id}">Cancel</button>` : item.status === "active" ? '<span class="muted-text">Checked in at desk</span>' : '<span class="muted-text">—</span>'}</span></div>`;
     })
     .join("");
@@ -919,13 +1012,15 @@ function deskPage() {
   const booking = state.deskBooking;
   const bookingTiming =
     booking?.status === "upcoming"
-      ? `Reserved ${formatDate(booking.createdAt)}`
+      ? isWaitingForSeat(booking)
+        ? `Reserved next · seat frees ${formatDate(booking.holdFrom)}`
+        : `Reserved ${formatDate(booking.createdAt)}`
       : booking
         ? `Session ends ${formatDate(booking.sessionEnd)}`
         : "";
   const bookingState = !booking
     ? `<div class="desk-booking-state empty"><span class="seat-chip muted">${icon("seat")}</span><div><strong>No active reservation</strong><span>Choose an available cubicle or computer station from the live map.</span></div></div><div class="desk-actions"><button class="primary-button large" data-action="desk-choose-seat">${icon("map")}Choose a seat</button></div>`
-    : `<div class="desk-booking-state ${booking.status === "upcoming" ? "booked" : "occupied"}"><span class="seat-chip ${booking.status === "upcoming" ? "booked" : "occupied"}">${icon("seat")}</span><div><strong>${esc(booking.seatCode)}</strong><span>${statusLabel(booking.status)} · ${floorLabel(booking.floor)}</span><small>${esc(bookingTiming)}</small><small class="live" data-live-seat-time="${booking.seatId}"></small></div></div><div class="desk-actions">${booking.status === "upcoming" ? `<button class="primary-button large" data-action="desk-checkin" data-id="${booking.id}">${icon("check")}Check in at desk</button><button class="secondary-button large" data-action="release-seat" data-id="${booking.seatId}">Cancel reservation</button>` : `<button class="primary-button large" data-action="desk-checkout" data-id="${booking.id}">${icon("logout")}Check out at desk</button>`}</div>`;
+    : `<div class="desk-booking-state ${booking.status === "upcoming" ? "booked" : "occupied"}"><span class="seat-chip ${booking.status === "upcoming" ? "booked" : "occupied"}">${icon("seat")}</span><div><strong>${esc(booking.seatCode)}</strong><span>${statusLabel(booking.status)} · ${floorLabel(booking.floor)}</span><small>${esc(bookingTiming)}</small><small class="live" data-live-seat-time="${booking.seatId}"></small></div></div><div class="desk-actions">${booking.status === "upcoming" ? `<button class="primary-button large" data-action="desk-checkin" data-id="${booking.id}">${icon("check")}Check in at desk</button><button class="secondary-button large" data-action="release-seat" data-id="${booking.seatId}">Cancel reservation</button>` : `<button class="primary-button large" data-action="desk-checkout" data-id="${booking.id}">${icon("logout")}Check out at desk</button>`}</div>${extendPanel(booking, Boolean(state.deskNextBooking))}${state.deskNextBooking ? `<div class="desk-next-seat"><span class="seat-chip booked">${icon("seat")}</span><div><strong>Next seat: ${esc(state.deskNextBooking.seatCode)}</strong><small>Held from ${formatDate(state.deskNextBooking.holdFrom)} · checking in ends the current session</small></div><button class="primary-button" data-action="desk-checkin" data-id="${state.deskNextBooking.id}">${icon("check")}Check in to ${esc(state.deskNextBooking.seatCode)}</button></div>` : ""}`;
   const selectedMarkup = !selected
     ? `<div class="panel desk-empty">${emptyState("desk", "Find a student to begin", "Search by registration number, full name, or MUBAS email. This supports students who do not have a phone.")}</div>`
     : `<article class="panel desk-card"><div class="desk-card-heading"><span class="user-avatar large">${esc(initials(selected.fullName))}</span><div><p class="page-eyebrow">Student selected</p><h2>${esc(selected.fullName)}</h2><p>${esc(selected.registrationNumber || "No registration number")} · ${esc(selected.email)}</p></div><button class="text-button" data-action="clear-desk-student">Change</button></div>${bookingState}</article>`;
@@ -947,7 +1042,7 @@ function deskPage() {
       ],
       [
         "Checked in",
-        state.seats.filter((item) => item.status === "occupied").length,
+        state.seats.filter((item) => ["occupied", "almostfree"].includes(item.status)).length,
         "Currently studying",
         "orange",
         "users",
@@ -966,7 +1061,7 @@ function deskPage() {
 function camerasPage() {
   const observations = state.cameras || [];
   const occupied = observations.filter((item) => item.isOccupied).length;
-  return `${header("Camera monitoring", "Occupancy detection", "Camera integrations send seat-level occupancy signals. The system stores occupancy metadata only, never live video.", `<button class="secondary-button" data-view="seats">${icon("map")}Open live floor plans</button>`)}${stats(
+  return `${header("Camera monitoring", "Occupancy detection", "Camera integrations send seat-level occupancy signals. The system stores occupancy metadata only, never live video.", `<button class="primary-button" data-view="station">${icon("camera")}Use this phone as a camera</button><button class="secondary-button" data-view="seats">${icon("map")}Open live floor plans</button>`)}${stats(
     [
       [
         "Camera reports",
@@ -991,7 +1086,7 @@ function camerasPage() {
         "shield",
       ],
     ],
-  )}<section class="camera-layout"><article class="panel camera-guide"><p class="page-eyebrow">Integration status</p><h2>${observations.length ? "Receiving camera observations" : "Ready for a camera detector"}</h2><p>Connect a calibrated camera or vision service to the secure occupancy endpoint. Unreserved seats update from camera reports; bookings stay controlled by reception, so a missed detection cannot release a student’s reservation.</p><code>POST /api/camera/observations</code>${note("shield", "Privacy by design", "<p>Send seat IDs such as <b>GF-001</b> or <b>FF-001</b> with occupancy results only — never student identities or video.</p>")}</article><section class="panel camera-observations table-panel"><h2>Latest observations</h2>${observations.length ? `<div class="wide-table"><div class="table-head"><span>Camera</span><span>Seat</span><span>Detected state</span><span>Observed</span></div>${observations.map((item) => `<div><span>${esc(item.cameraName)}</span><span><strong>${esc(item.seatCode)}</strong></span><span><span class="status-pill ${item.isOccupied ? "occupied" : "available"}">${item.isOccupied ? "Occupied" : "Available"}${item.confidence === null || item.confidence === undefined ? "" : ` · ${Math.round(Number(item.confidence) * 100)}%`}</span></span><span>${formatDate(item.observedAt)}</span></div>`).join("")}</div>` : emptyState("camera", "No camera reports yet", "Add a camera detector and configure its access key to start receiving occupancy updates.")}</section></section>`;
+  )}<section class="camera-layout"><article class="panel camera-guide"><p class="page-eyebrow">Integration status</p><h2>${observations.length ? "Receiving camera observations" : "Ready for a camera"}</h2><p><b>No CCTV needed:</b> sign in on a phone, press <b>Use this phone as a camera</b>, point it at a group of seats, and mark each seat once. The phone detects people itself and updates the floor plan.</p><p>Unreserved seats update from camera reports; bookings stay controlled by reception, so a missed detection cannot release a student’s reservation. External detectors can also post to the secure endpoint with the camera integration key.</p><code>POST /api/camera/observations</code>${note("shield", "Privacy by design", "<p>Send seat IDs such as <b>GF-001</b> or <b>FF-001</b> with occupancy results only — never student identities or video.</p>")}</article><section class="panel camera-observations table-panel"><h2>Latest observations</h2>${observations.length ? `<div class="wide-table"><div class="table-head"><span>Camera</span><span>Seat</span><span>Detected state</span><span>Observed</span></div>${observations.map((item) => `<div><span>${esc(item.cameraName)}</span><span><strong>${esc(item.seatCode)}</strong></span><span><span class="status-pill ${item.isOccupied ? "occupied" : "available"}">${item.isOccupied ? "Occupied" : "Available"}${item.confidence === null || item.confidence === undefined ? "" : ` · ${Math.round(Number(item.confidence) * 100)}%`}</span></span><span>${formatDate(item.observedAt)}</span></div>`).join("")}</div>` : emptyState("camera", "No camera reports yet", "Start a phone camera station, or connect a camera detector, to begin receiving occupancy updates.")}</section></section>`;
 }
 
 function occupancyPanel() {
@@ -1055,7 +1150,7 @@ function staffOverview() {
       ["Available", available, "Ready to book", "green", "seat"],
       [
         "Occupied",
-        state.seats.filter((item) => item.status === "occupied").length,
+        state.seats.filter((item) => ["occupied", "almostfree"].includes(item.status)).length,
         "Checked in",
         "orange",
         "users",
@@ -1104,7 +1199,7 @@ function reportsPage() {
 }
 function settingsPage() {
   const settings = state.settings || {};
-  return `${header("System settings", "Booking rules", "These live settings apply to every new reservation.")}<section class="panel"><form id="settings-form" class="settings-form"><fieldset><legend>Session timing</legend><label><span>Session duration <small>(minutes)</small></span><input name="session_duration_minutes" type="number" min="30" value="${esc(settings.session_duration_minutes)}" required /></label><label><span>Arrival window <small>(minutes)</small></span><input name="arrival_window_minutes" type="number" min="1" value="${esc(settings.arrival_window_minutes || 15)}" required /></label><label><span>Final release warning <small>(minutes)</small></span><input name="release_warning_minutes" type="number" min="1" value="${esc(settings.release_warning_minutes || 10)}" required /></label></fieldset><fieldset><legend>Library hours</legend><label>Opens<input name="library_open" type="time" value="${esc(settings.library_open)}" required /></label><label>Closes<input name="library_close" type="time" value="${esc(settings.library_close)}" required /></label></fieldset><button class="primary-button" type="submit">${icon("check")}Save settings</button></form></section>`;
+  return `${header("System settings", "Booking rules", "These live settings apply to every new reservation.")}<section class="panel"><form id="settings-form" class="settings-form"><fieldset><legend>Session timing</legend><label><span>Session duration <small>(minutes)</small></span><input name="session_duration_minutes" type="number" min="30" value="${esc(settings.session_duration_minutes)}" required /></label><label><span>Arrival window <small>(minutes)</small></span><input name="arrival_window_minutes" type="number" min="1" value="${esc(settings.arrival_window_minutes || 15)}" required /></label><label><span>Final release warning <small>(minutes)</small></span><input name="release_warning_minutes" type="number" min="1" value="${esc(settings.release_warning_minutes || 10)}" required /></label></fieldset><fieldset><legend>Almost free and extra time</legend><label><span>Reserve-next window <small>(last minutes of a session)</small></span><input name="session_warning_minutes" type="number" min="1" value="${esc(settings.session_warning_minutes || 15)}" required /></label><label><span>Add-time window <small>(last minutes of a session)</small></span><input name="extension_window_minutes" type="number" min="1" value="${esc(settings.extension_window_minutes || 10)}" required /></label><label><span>Maximum extra time <small>(minutes per booking)</small></span><input name="max_extension_minutes" type="number" min="0" value="${esc(settings.max_extension_minutes || 120)}" required /></label></fieldset><fieldset><legend>Library hours</legend><label>Opens<input name="library_open" type="time" value="${esc(settings.library_open)}" required /></label><label>Closes<input name="library_close" type="time" value="${esc(settings.library_close)}" required /></label></fieldset><button class="primary-button" type="submit">${icon("check")}Save settings</button></form></section>`;
 }
 
 function profilePage() {
@@ -1133,6 +1228,7 @@ function pomodoroPage() {
 }
 
 function render() {
+  if (!state.user || state.view !== "station") stopStation();
   if (!state.user) return authPage();
   let page;
   if (state.user.role === "student")
@@ -1151,6 +1247,7 @@ function render() {
         desk: deskPage,
         seats: seatsPage,
         cameras: camerasPage,
+        station: stationPage,
         notifications: notificationsPage,
         profile: profilePage,
       }[state.view] || staffOverview
@@ -1161,6 +1258,7 @@ function render() {
         desk: deskPage,
         seats: seatsPage,
         cameras: camerasPage,
+        station: stationPage,
         users: usersPage,
         reports: reportsPage,
         settings: settingsPage,
@@ -1169,6 +1267,7 @@ function render() {
       }[state.view] || adminOverview
     )();
   shell(page);
+  if (state.view === "station") mountStation();
   if (state.view === "pomodoro") updateTimerDisplay();
   if (state.view === "desk" && !state.deskStudent && window.innerWidth > 820)
     document.querySelector("#desk-search-form input")?.focus();
@@ -1181,13 +1280,19 @@ async function refresh(view = state.view) {
   render();
 }
 
+async function loadDeskBooking() {
+  const result = state.deskStudent
+    ? await api(`/admin/students/${state.deskStudent.id}/booking`)
+    : { booking: null, nextBooking: null };
+  state.deskBooking = result.booking;
+  state.deskNextBooking = result.nextBooking || null;
+}
+
 async function selectDeskStudent(id) {
   state.deskStudent =
     state.deskStudents.find((student) => Number(student.id) === Number(id)) ||
     null;
-  state.deskBooking = state.deskStudent
-    ? (await api(`/admin/students/${state.deskStudent.id}/booking`)).booking
-    : null;
+  await loadDeskBooking();
   state.deskMode = false;
   render();
 }
@@ -1243,6 +1348,26 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (!action) return;
+  if (action === "extend-session") {
+    const button = event.target.closest("[data-id]");
+    try {
+      const result = await api(`/bookings/${button.dataset.id}/extend`, {
+        method: "POST",
+        body: JSON.stringify({ minutes: Number(button.dataset.minutes) }),
+      });
+      toast(result.message);
+      if (state.deskStudent)
+        await loadDeskBooking();
+      await refresh();
+    } catch (error) {
+      toast(error.message, "info");
+    }
+    return;
+  }
+  if (action.startsWith("station-")) {
+    await handleStationAction(action, event);
+    return;
+  }
   if (action === "toggle-timers") {
     state.timersOpen = !state.timersOpen;
     render();
@@ -1298,6 +1423,7 @@ document.addEventListener("click", async (event) => {
   if (action === "clear-desk-student") {
     state.deskStudent = null;
     state.deskBooking = null;
+    state.deskNextBooking = null;
     state.deskMode = false;
     render();
     return;
@@ -1354,10 +1480,7 @@ document.addEventListener("click", async (event) => {
       action === "desk-checkout" ||
       action === "release-seat"
     ) {
-      if (state.deskStudent)
-        state.deskBooking = (
-          await api(`/admin/students/${state.deskStudent.id}/booking`)
-        ).booking;
+      if (state.deskStudent) await loadDeskBooking();
       await loadData();
       render();
     } else
@@ -1402,7 +1525,11 @@ document.addEventListener("submit", async (event) => {
       state.view = "booking";
       render();
       toast(
-        `Seat reserved. Please check in with reception within ${rules().arrivalWindow} minutes.`,
+        result.booking.moving
+          ? `${result.booking.seatCode} reserved. When your session ends, check in at reception to move.`
+          : result.booking.reservedNext
+          ? `Seat reserved next. Go to reception when it frees at ${formatDate(result.booking.holdFrom)}.`
+          : `Seat reserved. Please check in with reception within ${rules().arrivalWindow} minutes.`,
       );
       try {
         await refresh("booking");
@@ -1426,9 +1553,7 @@ document.addEventListener("submit", async (event) => {
       });
       state.deskMode = false;
       state.selectedSeat = null;
-      state.deskBooking = (
-        await api(`/admin/students/${state.deskStudent.id}/booking`)
-      ).booking;
+      await loadDeskBooking();
       toast("Desk reservation created.");
       await refresh("desk");
       return;
@@ -1440,6 +1565,7 @@ document.addEventListener("submit", async (event) => {
       state.deskStudents = result.students || [];
       state.deskStudent = null;
       state.deskBooking = null;
+      state.deskNextBooking = null;
       render();
       return;
     }
@@ -1496,7 +1622,8 @@ setInterval(async () => {
   if (!state.user) return;
   try {
     await loadData();
-    render();
+    // Re-rendering the camera station would restart its video, so leave that page alone.
+    if (state.view !== "station") render();
   } catch {}
 }, 60000);
 

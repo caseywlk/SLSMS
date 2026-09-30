@@ -1,12 +1,25 @@
 const express = require('express');
+const jwt = require('jsonwebtoken');
 const db = require('../config/db');
+const { normaliseRole } = require('../middleware/auth');
 
 const router = express.Router();
 
-router.post('/observations', async (req, res, next) => {
+// Accepts either an external detector's integration key or a signed-in staff member (the in-app phone camera station).
+function isAuthorisedCamera(req) {
   const integrationKey = process.env.CAMERA_INGEST_KEY;
-  if (!integrationKey) return res.status(503).json({ error: 'Camera integration is not configured. Set CAMERA_INGEST_KEY first.' });
-  if (req.get('x-camera-key') !== integrationKey) return res.status(401).json({ error: 'Invalid camera integration key.' });
+  if (integrationKey && req.get('x-camera-key') === integrationKey) return true;
+  const token = String(req.get('authorization') || '').split(' ')[1];
+  if (!token) return false;
+  try {
+    return ['librarian', 'admin'].includes(normaliseRole(jwt.verify(token, process.env.JWT_SECRET).role));
+  } catch {
+    return false;
+  }
+}
+
+router.post('/observations', async (req, res, next) => {
+  if (!isAuthorisedCamera(req)) return res.status(401).json({ error: 'Sign in as library staff or provide a valid camera integration key.' });
 
   const cameraName = String(req.body.cameraName || '').trim().slice(0, 100);
   const observations = Array.isArray(req.body.observations) ? req.body.observations : [];

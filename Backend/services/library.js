@@ -6,7 +6,9 @@ const defaults = {
   session_duration_minutes: '120',
   arrival_window_minutes: '15',
   release_warning_minutes: '10',
-  session_warning_minutes: '20',
+  session_warning_minutes: '15',
+  extension_window_minutes: '10',
+  max_extension_minutes: '120',
   library_open: '07:00',
   library_close: '22:00',
   allow_weekend_bookings: 'true',
@@ -26,8 +28,30 @@ function bookingRules(config) {
     sessionDuration: minutes(config.session_duration_minutes, 120),
     arrivalWindow: minutes(config.arrival_window_minutes, 15),
     releaseWarning: minutes(config.release_warning_minutes, 10),
-    sessionWarning: minutes(config.session_warning_minutes, 20)
+    // The "almost free" window: the seat can be reserved next by another student.
+    sessionWarning: minutes(config.session_warning_minutes, 15),
+    // In the final minutes of a session with nobody queued, the student may add time up to this total.
+    extensionWindow: minutes(config.extension_window_minutes, 10),
+    maxExtension: minutes(config.max_extension_minutes, 120)
   };
+}
+
+// Derives a seat's status from its bookings: an active session keeps it occupied (or almost free),
+// a waiting reservation keeps it booked, otherwise it is available.
+async function syncSeatStatus(connection, seatId) {
+  const [[seat]] = await connection.query('SELECT status FROM seats WHERE seat_id = ? FOR UPDATE', [seatId]);
+  if (!seat || seat.status === 'out_of_service') return;
+  const [bookings] = await connection.query("SELECT status FROM bookings WHERE seat_id = ? AND status IN ('upcoming', 'active')", [seatId]);
+  const status = bookings.some((booking) => booking.status === 'active')
+    ? (['occupied', 'almostfree'].includes(seat.status) ? seat.status : 'occupied')
+    : bookings.length ? 'booked' : 'available';
+  if (status !== seat.status) await connection.query('UPDATE seats SET status = ? WHERE seat_id = ?', [status, seatId]);
+}
+
+// Tells the student queued for a seat that it is now free to check in.
+async function notifyNextInQueue(connection, seatId) {
+  const [next] = await connection.query("SELECT b.booking_id, b.user_id, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.seat_id = ? AND b.status = 'upcoming' LIMIT 1", [seatId]);
+  if (next.length) await notify(connection, next[0].user_id, next[0].booking_id, 'alert', `Seat ${next[0].seat_code} is free now. Go to the library desk to check in.`);
 }
 
 async function notify(connection, userId, bookingId, type, message) {
@@ -117,9 +141,15 @@ async function bootstrapDatabase() {
   await addSeatColumn('is_enabled', 'TINYINT(1) NOT NULL DEFAULT 1');
   await addBookingColumn('checkin_warning_sent', 'TINYINT(1) NOT NULL DEFAULT 0');
   await addBookingColumn('session_warning_sent', 'TINYINT(1) NOT NULL DEFAULT 0');
+  // When the arrival window starts: the reservation time, or for a "reserve next" booking, when the seat frees.
+  await addBookingColumn('hold_from', 'DATETIME NULL');
+  await addBookingColumn('extended_minutes', 'SMALLINT NOT NULL DEFAULT 0');
   await db.query('CREATE TABLE IF NOT EXISTS system_settings (setting_key VARCHAR(80) PRIMARY KEY, setting_value VARCHAR(255) NOT NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP)');
   await db.query('CREATE TABLE IF NOT EXISTS user_preferences (user_id INT NOT NULL PRIMARY KEY, pomodoro_enabled TINYINT(1) NOT NULL DEFAULT 0, focus_minutes SMALLINT NOT NULL DEFAULT 25, break_minutes SMALLINT NOT NULL DEFAULT 5, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, CONSTRAINT fk_user_preferences_user FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE)');
   await db.query('CREATE TABLE IF NOT EXISTS camera_observations (observation_id INT NOT NULL AUTO_INCREMENT PRIMARY KEY, camera_name VARCHAR(100) NOT NULL, seat_id INT NOT NULL, is_occupied TINYINT(1) NOT NULL, confidence DECIMAL(5,4) NULL, observed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, INDEX idx_camera_observations_seat_time (seat_id, observed_at), CONSTRAINT fk_camera_observations_seat FOREIGN KEY (seat_id) REFERENCES seats(seat_id) ON DELETE CASCADE)');
+  // One-time move of the almost-free window from the old 20-minute default to 15, matching "reserve next".
+  const [migration] = await db.query("INSERT IGNORE INTO system_settings (setting_key, setting_value) VALUES ('migration_reserve_next', 'done')");
+  if (migration.affectedRows) await db.query("UPDATE system_settings SET setting_value = '15' WHERE setting_key = 'session_warning_minutes' AND setting_value = '20'");
   for (const [key, value] of Object.entries(defaults)) await db.query('INSERT IGNORE INTO system_settings (setting_key, setting_value) VALUES (?, ?)', [key, value]);
   await syncFloorPlanSeats();
   // Hosted databases must supply their own starting passwords; the demo defaults only apply to a local database.
@@ -140,17 +170,38 @@ async function createImmediateBooking({ studentId, seatId, performedByUserId, so
     await connection.beginTransaction();
     const [students] = await connection.query("SELECT user_id, full_name FROM users WHERE user_id = ? AND role = 'Student' AND is_active = 1 FOR UPDATE", [studentId]);
     const [seats] = await connection.query('SELECT * FROM seats WHERE seat_id = ? AND is_enabled = 1 FOR UPDATE', [seatId]);
-    const [existing] = await connection.query("SELECT booking_id FROM bookings WHERE user_id = ? AND status IN ('upcoming', 'active') FOR UPDATE", [studentId]);
+    const [existing] = await connection.query("SELECT b.booking_id, b.status, b.seat_id, b.session_end, TIMESTAMPDIFF(SECOND, NOW(), b.session_end) AS seconds_left, EXISTS (SELECT 1 FROM bookings n WHERE n.seat_id = b.seat_id AND n.status = 'upcoming' AND n.user_id <> b.user_id) AS seat_taken FROM bookings b WHERE b.user_id = ? AND b.status IN ('upcoming', 'active') FOR UPDATE", [studentId]);
+    const [seatBookings] = await connection.query("SELECT status, session_end, session_end <= TIMESTAMPADD(MINUTE, ?, NOW()) AS in_window FROM bookings WHERE seat_id = ? AND status IN ('upcoming', 'active') FOR UPDATE", [rules.sessionWarning, seatId]);
     if (!students.length) throw Object.assign(new Error('An active student account is required.'), { status: 404 });
-    if (!seats.length || seats[0].status !== 'available') throw Object.assign(new Error('This seat is no longer available.'), { status: 409 });
-    if (existing.length) throw Object.assign(new Error('This student already has an active reservation.'), { status: 409 });
-    const [result] = await connection.query("INSERT INTO bookings (session_start, session_end, status, created_at, user_id, seat_id, checkin_warning_sent, session_warning_sent) VALUES (NOW(), TIMESTAMPADD(MINUTE, ?, NOW()), 'upcoming', NOW(), ?, ?, 0, 0)", [rules.sessionDuration + rules.arrivalWindow, studentId, seatId]);
-    const [[storedBooking]] = await connection.query('SELECT session_start AS sessionStart, session_end AS sessionEnd, created_at AS createdAt FROM bookings WHERE booking_id = ?', [result.insertId]);
-    await connection.query("UPDATE seats SET status = 'booked' WHERE seat_id = ?", [seatId]);
-    await notify(connection, studentId, result.insertId, 'confirmation', `Seat ${seats[0].seat_code} is reserved now. Check in with library staff within ${rules.arrivalWindow} minutes. Your ${rules.sessionDuration}-minute study session starts when reception checks you in.`);
-    await audit(connection, performedByUserId || studentId, source === 'desk' ? 'DESK_BOOKING_CREATED' : 'BOOKING_CREATED', 'bookings', result.insertId, seats[0].seat_code);
+    // A checked-in student whose seat is reserved next may book another seat in the final minutes, to keep studying.
+    const current = existing.find((booking) => booking.status === 'active');
+    const moving = Boolean(existing.length === 1 && current && Number(current.seat_taken) && Number(current.seconds_left) > 0 && Number(current.seconds_left) <= rules.extensionWindow * 60 && Number(current.seat_id) !== Number(seatId));
+    if (existing.length && !moving) {
+      const reason = existing.length > 1 ? 'You already have your next seat reserved.'
+        : current && Number(current.seat_id) === Number(seatId) ? 'This is your current seat.'
+        : current && Number(current.seat_taken) ? `You can book another seat during the last ${rules.extensionWindow} minutes of your session.`
+        : current ? `You already have a checked-in session. You can move to another seat only after someone reserves your seat next, during your last ${rules.extensionWindow} minutes.`
+        : 'This student already has an active reservation.';
+      throw Object.assign(new Error(reason), { status: 409 });
+    }
+    // A seat in its almost-free window can be reserved next, once, for when the current session ends.
+    const active = seatBookings.find((booking) => booking.status === 'active');
+    const reserveNext = Boolean(seats.length && active && Number(active.in_window) && seatBookings.length === 1 && seats[0].status !== 'out_of_service');
+    if (!seats.length || (!reserveNext && (seats[0].status !== 'available' || seatBookings.length))) throw Object.assign(new Error('This seat is no longer available.'), { status: 409 });
+    const [[{ now }]] = await connection.query('SELECT NOW() AS now');
+    // The hold starts when the seat frees and, for a student moving seats, when their current session ends.
+    const holdFrom = [now, reserveNext ? active.session_end : now, moving ? current.session_end : now].sort().pop();
+    const [result] = await connection.query("INSERT INTO bookings (session_start, session_end, status, created_at, hold_from, user_id, seat_id, checkin_warning_sent, session_warning_sent) VALUES (?, TIMESTAMPADD(MINUTE, ?, ?), 'upcoming', NOW(), ?, ?, ?, 0, 0)", [holdFrom, rules.sessionDuration + rules.arrivalWindow, holdFrom, holdFrom, studentId, seatId]);
+    const [[storedBooking]] = await connection.query('SELECT session_start AS sessionStart, session_end AS sessionEnd, created_at AS createdAt, hold_from AS holdFrom FROM bookings WHERE booking_id = ?', [result.insertId]);
+    if (!reserveNext) await connection.query("UPDATE seats SET status = 'booked' WHERE seat_id = ?", [seatId]);
+    await notify(connection, studentId, result.insertId, 'confirmation', moving
+      ? `Seat ${seats[0].seat_code} is reserved for you from ${String(holdFrom).slice(11, 16)}. When your current session ends, check in at the library desk within ${rules.arrivalWindow} minutes to move.`
+      : reserveNext
+      ? `Seat ${seats[0].seat_code} is reserved for you next. It frees at ${String(holdFrom).slice(11, 16)}; then check in with library staff within ${rules.arrivalWindow} minutes.`
+      : `Seat ${seats[0].seat_code} is reserved now. Check in with library staff within ${rules.arrivalWindow} minutes. Your ${rules.sessionDuration}-minute study session starts when reception checks you in.`);
+    await audit(connection, performedByUserId || studentId, source === 'desk' ? 'DESK_BOOKING_CREATED' : 'BOOKING_CREATED', 'bookings', result.insertId, `${seats[0].seat_code}${moving ? ' (moving seats)' : reserveNext ? ' (reserved next)' : ''}`);
     await connection.commit();
-    return { id: result.insertId, seatId, seatCode: seats[0].seat_code, section: seats[0].section, floor: seats[0].floor, studentName: students[0].full_name, sessionStart: storedBooking.sessionStart, sessionEnd: storedBooking.sessionEnd, createdAt: storedBooking.createdAt, status: 'upcoming', rules };
+    return { id: result.insertId, seatId, seatCode: seats[0].seat_code, section: seats[0].section, floor: seats[0].floor, studentName: students[0].full_name, sessionStart: storedBooking.sessionStart, sessionEnd: storedBooking.sessionEnd, createdAt: storedBooking.createdAt, holdFrom: storedBooking.holdFrom, reservedNext: reserveNext, moving, extendedMinutes: 0, status: 'upcoming', rules };
   } catch (error) {
     await connection.rollback();
     throw error;
@@ -166,24 +217,29 @@ async function maintainBookings() {
 
   try {
     await connection.beginTransaction();
-    const [warnings] = await connection.query(`SELECT b.booking_id, b.user_id, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.status = 'upcoming' AND b.checkin_warning_sent = 0 AND DATE_ADD(b.created_at, INTERVAL ${rules.arrivalWindow} MINUTE) <= NOW() AND DATE_ADD(b.created_at, INTERVAL ${holdMinutes} MINUTE) > NOW() FOR UPDATE`);
+    const [warnings] = await connection.query(`SELECT b.booking_id, b.user_id, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.status = 'upcoming' AND b.checkin_warning_sent = 0 AND DATE_ADD(COALESCE(b.hold_from, b.created_at), INTERVAL ${rules.arrivalWindow} MINUTE) <= NOW() AND DATE_ADD(COALESCE(b.hold_from, b.created_at), INTERVAL ${holdMinutes} MINUTE) > NOW() FOR UPDATE`);
     for (const booking of warnings) {
       await connection.query('UPDATE bookings SET checkin_warning_sent = 1 WHERE booking_id = ?', [booking.booking_id]);
       await notify(connection, booking.user_id, booking.booking_id, 'alert', `Please check in at the library desk within ${rules.releaseWarning} minutes. Your reservation for ${booking.seat_code} will otherwise be released.`);
     }
-    const [expired] = await connection.query(`SELECT booking_id, user_id, seat_id FROM bookings WHERE status = 'upcoming' AND DATE_ADD(created_at, INTERVAL ${holdMinutes} MINUTE) <= NOW() FOR UPDATE`);
+    const [expired] = await connection.query(`SELECT booking_id, user_id, seat_id FROM bookings WHERE status = 'upcoming' AND DATE_ADD(COALESCE(hold_from, created_at), INTERVAL ${holdMinutes} MINUTE) <= NOW() FOR UPDATE`);
     for (const booking of expired) {
       await connection.query("UPDATE bookings SET status = 'no-show' WHERE booking_id = ?", [booking.booking_id]);
-      await connection.query("UPDATE seats SET status = 'available' WHERE seat_id = ?", [booking.seat_id]);
+      await syncSeatStatus(connection, booking.seat_id);
       await notify(connection, booking.user_id, booking.booking_id, 'release', `Your reservation was released because check-in was not completed within ${holdMinutes} minutes.`);
     }
     const [sessionsNearEnd] = await connection.query(`SELECT b.booking_id, b.user_id, b.seat_id, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.status = 'active' AND b.session_warning_sent = 0 AND b.session_end > NOW() AND b.session_end <= TIMESTAMPADD(MINUTE, ?, NOW()) FOR UPDATE`, [rules.sessionWarning]);
     for (const booking of sessionsNearEnd) {
       await connection.query('UPDATE bookings SET session_warning_sent = 1 WHERE booking_id = ?', [booking.booking_id]);
       await connection.query("UPDATE seats SET status = 'almostfree' WHERE seat_id = ? AND status = 'occupied'", [booking.seat_id]);
-      await notify(connection, booking.user_id, booking.booking_id, 'alert', `Your session at ${booking.seat_code} ends in about ${rules.sessionWarning} minutes. Please prepare to check out at reception.`);
+      await notify(connection, booking.user_id, booking.booking_id, 'alert', `Your session at ${booking.seat_code} ends in about ${rules.sessionWarning} minutes. Other students can now reserve this seat next. If nobody does, you can add up to ${rules.maxExtension} more minutes during the last ${rules.extensionWindow} minutes.`);
     }
-    await connection.query("UPDATE bookings b JOIN seats s ON b.seat_id = s.seat_id SET b.status = 'completed', s.status = 'available' WHERE b.status = 'active' AND b.session_end <= NOW()");
+    const [finished] = await connection.query("SELECT booking_id, seat_id FROM bookings WHERE status = 'active' AND session_end <= NOW() FOR UPDATE");
+    for (const booking of finished) {
+      await connection.query("UPDATE bookings SET status = 'completed' WHERE booking_id = ?", [booking.booking_id]);
+      await syncSeatStatus(connection, booking.seat_id);
+      await notifyNextInQueue(connection, booking.seat_id);
+    }
     await connection.commit();
   } catch (error) {
     await connection.rollback();
@@ -193,4 +249,4 @@ async function maintainBookings() {
   }
 }
 
-module.exports = { audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, maintainBookings, notify, portalRole, settings };
+module.exports = { audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, maintainBookings, notify, notifyNextInQueue, portalRole, settings, syncSeatStatus };
