@@ -1,0 +1,37 @@
+# Render blueprint: one web service running the Express API, which also serves the Frontend folder.
+# Secrets are entered in the Render dashboard (sync: false), never stored here.
+services:
+  - type: web
+    name: mubas-seats
+    runtime: node
+    plan: free
+    buildCommand: npm --prefix Backend ci
+    startCommand: npm --prefix Backend start
+    healthCheckPath: /api
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: DB_TIMEZONE
+        value: "+02:00"
+      - key: DB_SSL
+        value: "true"
+      - key: DB_HOST
+        sync: false
+      - key: DB_PORT
+        sync: false
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: DB_NAME
+        sync: false
+      - key: DB_SSL_CA
+        sync: false
+      - key: JWT_SECRET
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: LIBRARIAN_PASSWORD
+        sync: false
