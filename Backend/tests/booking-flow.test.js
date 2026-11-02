@@ -42,11 +42,11 @@ run('Booking flow: reserve next, extensions, seat moves', async (check) => {
   r = await call('POST', `/bookings/${idA}/extend`, [a, 'student'], { minutes: 90 });
   check('A extends by 90 min in the last 10 min', r.status === 200 && Number(r.body.extendedMinutes) === 90, r.body.error);
   await setEnd(idA, 5);
-  // Extra time is capped by the seat's ranking-based limit (2 h 30 here: no demand history yet, middle of the scale).
-  r = await call('POST', `/bookings/${idA}/extend`, [a, 'student'], { minutes: 90 });
-  check('A cannot go past the seat limit in extra time (60 min left)', r.status === 400 && /up to 60/.test(r.body.error), r.body.error);
-  r = await call('POST', `/bookings/${idA}/extend`, librarian, { minutes: 60 });
-  check('reception adds the last 60 min', r.status === 200 && Number(r.body.extendedMinutes) === 150, r.body.error);
+  // Extra time is capped by the seat's limit (4 h here: no week of real bookings yet, so every seat gets the longest session).
+  r = await call('POST', `/bookings/${idA}/extend`, [a, 'student'], { minutes: 180 });
+  check('A cannot go past the seat limit in extra time (150 min left)', r.status === 400 && /up to 150/.test(r.body.error), r.body.error);
+  r = await call('POST', `/bookings/${idA}/extend`, librarian, { minutes: 150 });
+  check('reception adds the last 150 min', r.status === 200 && Number(r.body.extendedMinutes) === 240, r.body.error);
 
   await setEnd(idA, 10);
   r = await call('POST', '/bookings', [d, 'student'], { seatId: gf1 });

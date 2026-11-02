@@ -138,6 +138,8 @@ function suggestionsCard() {
 // Floor plan colouring: live status (default), student rating, or how wanted the seat is now.
 const MAP_COLOURS = [["status", "Live status"], ["rating", "Rating"], ["popularity", "Popularity"]];
 function mapColourToggle() {
+  const hasRatings = state.seats.some((seat) => seat.ratingCount > 0);
+  if (!hasRatings && !state.demandReady) return "";
   return `<div class="segmented map-colour" aria-label="Colour seats by">${MAP_COLOURS.map(([mode, label]) => `<button class="${(state.mapColour || "status") === mode ? "active" : ""}" data-action="map-colour" data-id="${mode}">${label}</button>`).join("")}</div>`;
 }
 function seatHeat(seat) {

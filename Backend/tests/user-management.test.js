@@ -11,9 +11,13 @@ run('User management: edit, deactivate, reset password, delete', async (check) =
   const b = await addStudent('UB');
   let r = await call('PUT', `/admin/users/${a}`, librarian, { fullName: 'X', email: 'x@test.mw' });
   check('librarians cannot edit accounts', r.status === 403);
-  r = await call('PUT', `/admin/users/${a}`, admin, { fullName: 'Alice Banda', email: 'Alice@Test.mw', studentId: 'BED-1', role: 'Student' });
-  check('admin edits name, email and registration number', r.status === 200 && (await userRow(a)).full_name === 'Alice Banda' && (await userRow(a)).email === 'alice@test.mw', r.body.error);
-  r = await call('PUT', `/admin/users/${b}`, admin, { fullName: 'B', email: 'alice@test.mw' });
+  r = await call('PUT', `/admin/users/${a}`, admin, { fullName: 'Alice Banda', email: 'Bed24-ABanda@MUBAS.ac.mw', studentId: 'bed-24-ed-101', role: 'Student' });
+  check('admin edits name, email and registration number', r.status === 200 && (await userRow(a)).full_name === 'Alice Banda' && (await userRow(a)).email === 'bed24-abanda@mubas.ac.mw' && (await userRow(a)).student_id === 'BED/24/ED/101', r.body.error);
+  r = await call('PUT', `/admin/users/${a}`, admin, { fullName: 'Alice Banda', email: 'alice@gmail.com', studentId: 'BED/24/ED/101', role: 'Student' });
+  check('a non-MUBAS email is refused', r.status === 400 && /MUBAS/.test(r.body.error), r.body.error);
+  r = await call('PUT', `/admin/users/${a}`, admin, { fullName: 'Alice Banda', email: 'bed24-abanda@mubas.ac.mw', studentId: 'BED-1', role: 'Student' });
+  check('a badly formed registration number is refused', r.status === 400, r.body.error);
+  r = await call('PUT', `/admin/users/${b}`, admin, { fullName: 'B', email: 'bed24-abanda@mubas.ac.mw', studentId: 'BED/24/ED/102', role: 'Student' });
   check('an email already in use is refused', r.status === 409, r.body.error);
   r = await call('PUT', `/admin/users/${admin[0]}`, admin, { fullName: 'Admin', email: 'admin@mubas.ac.mw', role: 'Staff' });
   check('an admin cannot remove their own admin role', r.status === 400, r.body.error);
@@ -44,6 +48,25 @@ run('User management: edit, deactivate, reset password, delete', async (check) =
   check('deleting an account with no history removes it completely', r.status === 200 && !(await userRow(b)));
   r = await call('DELETE', `/admin/users/${admin[0]}`, admin);
   check('an admin cannot delete themselves', r.status === 400);
+
+  // Registration: MUBAS students only.
+  const register = (body) => call('POST', '/auth/register', null, { fullName: 'Chikondi Banda', password: 'StrongPass1', ...body });
+  r = await register({ email: 'chikondi@gmail.com', studentId: 'BIS/23/ME/050' });
+  check('registration refuses a non-MUBAS email', r.status === 400 && /MUBAS email/.test(r.body.error), r.body.error);
+  r = await register({ email: 'bis23-cbanda@mubas.ac.mw', studentId: '12345' });
+  check('registration refuses a badly formed registration number', r.status === 400 && /BIS\/23\/ME\/019/.test(r.body.error), r.body.error);
+  r = await register({ email: 'bis23-cbanda@mubas.ac.mw', studentId: 'BIS/45/ME/050' });
+  check('registration refuses a future intake year', r.status === 400 && /intake year/.test(r.body.error), r.body.error);
+  r = await register({ email: 'bit22-cbanda@mubas.ac.mw', studentId: 'BIS/23/ME/050' });
+  check('registration refuses an email and registration number that do not match', r.status === 400 && /Check both/.test(r.body.error), r.body.error);
+  r = await register({ fullName: 'Chikondi', email: 'bis23-cbanda@mubas.ac.mw', studentId: 'BIS/23/ME/050' });
+  check('registration needs a first name and surname', r.status === 400, r.body.error);
+  r = await register({ email: 'BIS23-CBanda@mubas.ac.mw', studentId: 'bis-23-me-050' });
+  check('a MUBAS student registers; details are stored in standard form', r.status === 201 && r.body.user.studentId === 'BIS/23/ME/050' && r.body.user.email === 'bis23-cbanda@mubas.ac.mw', r.body.error);
+  r = await register({ email: 'bis23-other@mubas.ac.mw', studentId: 'BIS/23/ME/050' });
+  check('the same registration number cannot register twice', r.status === 409 && /registration number/.test(r.body.error), r.body.error);
+  r = await call('POST', '/auth/login', null, { identifier: 'bis-23-me-050', password: 'StrongPass1' });
+  check('signing in with the registration number typed with dashes works', r.status === 200 && Boolean(r.body.token), r.body.error);
 
   await tearDown();
 });

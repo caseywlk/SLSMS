@@ -9,9 +9,11 @@ The interactive floor-plan view contains 618 individually selectable positions. 
 
 ## Booking and reception workflow
 
+- **Who can register:** only MUBAS students. The email must end in `@mubas.ac.mw`, and the registration number must look like `BIS/23/ME/019` (dashes, spaces or lower case are accepted and stored in that standard form; the intake year must be within the last 10 years). If the email starts with a programme and year (`bis23-…`), it must match the registration number. Students can sign in with their email or registration number.
+
 - A student books a position **now**, **later today**, or **tomorrow** (15-minute slots during library hours). A booking for later leaves the seat open for others until 15 minutes before its time; two bookings on the same seat can never overlap.
 - Each booking has a 15-minute arrival window (from its start time). The study session starts only after reception checks the student in; check-in opens 15 minutes early. A late check-in during the extra 10-minute warning period is allowed, but the late time is deducted from the session.
-- Students check in and out either at reception (a librarian or administrator searches by registration number, name, or email, and can also book on a student's behalf) or by **scanning the QR code on the seat**. A QR check-in only works when the seat camera sees someone at the seat, or, for seats without a camera, when the phone is on the library Wi-Fi (Settings → QR check-in; empty = any network). Scanning again says "I'm back" (resets the away timer) or checks out. Administrators print the codes from **Seat QR codes**. Students scan from **Scan seat QR** in the app (live camera, a photo of the code, or typing the seat code), or with their phone's camera app, which opens the same page.
+- Students check in and out either at reception (a librarian or administrator searches by registration number, name, or email, and can also book on a student's behalf) or by **scanning the QR code on the seat**. A QR check-in only works when the seat camera sees someone at the seat, or, for seats without a camera, when the phone is on the library Wi-Fi (Settings → QR check-in; empty = any network). Scanning again says "I'm back" (resets the away timer) or checks out. Scanning a seat someone else holds says it is booked by another student (or a lecturer) and until when. Administrators print the codes from **Seat QR codes**. Students with a booking scan from **Scan seat QR** in the app (live camera, a photo of the code, or typing the seat code), or with their phone's camera app, which opens the same page.
 - After 15 minutes without check-in the student gets a final warning; after another 5 minutes the booking is released automatically (both times are settings).
 - In the last 15 minutes of a session the seat is **Almost free**: another student can reserve it next. If nobody does, the student can add time in the last 10 minutes, up to the seat's popularity-ranked limit in total (no fixed maximum). If somebody does, the student may book another seat in the last 10 minutes and move.
 - Students can enable an optional Pomodoro focus timer in **My profile**.
@@ -72,6 +74,18 @@ Each student has one conversation with **Reception**: any librarian or administr
 **Reports** (librarians and administrators) cover the last 7, 30 or 90 days: bookings per day with no-shows, a day × hour heat map of check-ins, most and least loved seats, what students value (feedback tags), area popularity (sessions per seat), check-ins by hour, QR versus desk check-ins, and camera figures. The **Suggestions** panel is written by simple, explainable rules in `Backend/services/reports.js` (busiest and quietest times, high no-show rate, poorly rated or never-used seats, areas in much higher demand, students turned away, sessions ended for being away, frequent extensions). Each suggestion shows the numbers it is based on, and nothing is changed automatically.
 
 Students see **Suggested for you right now** (free seats that are well rated and allow longer sessions, plus the quietest time later today), can colour the floor plan by **rating** or **popularity**, and the focus timer shows details of their current seat.
+
+## Sample week of data
+
+### Before there is real data
+
+Seat values are never made up. Until the library has a week of real bookings:
+
+- **Every seat gets the longest session (4 h).** The popularity ranking only starts setting shorter limits on wanted seats once there are 7 days of real bookings.
+- **Busy times come from the student survey.** The share of students who said they like to study at each hour is entered in **Settings → Busy hours from the student survey** (`survey_busy_hours`). Students see it as "From the student survey"; after the first week real bookings take over.
+- **Ratings come only from students' own feedback** after their sessions. The floor plan's Rating and Popularity views appear once there is real data.
+
+An earlier version could add a made-up "sample week". The server now removes any such records at start-up (inactive `@sample.invalid` accounts with their sessions and ratings); `npm --prefix Backend run sample-data:remove` does the same by hand.
 
 ## Run it
 

@@ -5,6 +5,7 @@ const { requireRole, verifyToken } = require('../middleware/auth');
 const QRCode = require('qrcode');
 const { audit, awayAllowance, bookingRules, createImmediateBooking, notify, settings, syncSeatStatus, CAMERA_STALE_SECONDS, QUEUE_WINDOW_SQL, RESTORE_MINUTES, WANTING_SQL } = require('../services/library');
 const { buildReport } = require('../services/reports');
+const { checkEmail, checkRegNumber } = require('../services/identity');
 
 // Compares what each camera sees with what the bookings say. Returns a check code per seat.
 function verifySeat(row, rules) {
@@ -176,7 +177,7 @@ router.patch('/seats/:id/status', verifyToken, requireRole('librarian', 'admin')
 });
 
 router.get('/users', verifyToken, requireRole('admin'), async (req, res, next) => { try { const [users] = await db.query('SELECT user_id AS id, student_id AS studentId, full_name AS fullName, email, role, is_active AS isActive, created_at AS createdAt FROM users ORDER BY created_at DESC'); res.json({ users }); } catch (error) { next(error); } });
-router.post('/users', verifyToken, requireRole('admin'), async (req, res, next) => { try { const { fullName, email, password, role = 'Staff', studentId = null } = req.body; if (!fullName || !email || !password) return res.status(400).json({ error: 'Name, email, and password are required.' }); const [result] = await db.query('INSERT INTO users (student_id, full_name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, NOW())', [studentId, fullName, email.toLowerCase(), await bcrypt.hash(password, 12), role === 'Admin' ? 'Admin' : 'Staff']); res.status(201).json({ id: result.insertId }); } catch (error) { next(error); } });
+router.post('/users', verifyToken, requireRole('admin'), async (req, res, next) => { try { const { fullName, email, password, role = 'Staff', studentId = null } = req.body; if (!fullName || !email || !password) return res.status(400).json({ error: 'Name, email, and password are required.' }); let cleanEmail; try { cleanEmail = checkEmail(email); } catch (error) { return res.status(400).json({ error: error.message }); } if (password.length < 8) return res.status(400).json({ error: 'The password needs at least 8 characters.' }); const [result] = await db.query('INSERT INTO users (student_id, full_name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, NOW())', [studentId, fullName, cleanEmail, await bcrypt.hash(password, 12), role === 'Admin' ? 'Admin' : 'Staff']); res.status(201).json({ id: result.insertId }); } catch (error) { next(error); } });
 // ---------- User management (admin) ----------
 const ROLE_VALUES = { student: 'Student', librarian: 'Staff', staff: 'Staff', admin: 'Admin' };
 const userError = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -211,10 +212,12 @@ async function withUser(req, res, work) {
 // Edit name, email, registration number and role.
 router.put('/users/:id', verifyToken, requireRole('admin'), (req, res) => withUser(req, res, async (connection, user) => {
   const fullName = String(req.body.fullName || '').trim();
-  const email = String(req.body.email || '').trim().toLowerCase();
-  const studentId = String(req.body.studentId || '').trim() || null;
   const role = ROLE_VALUES[String(req.body.role || '').toLowerCase()] || user.role;
-  if (!fullName || !email) throw userError('Name and email are required.');
+  if (!fullName) throw userError('Name is required.');
+  const email = checkEmail(req.body.email);
+  // Students must keep a valid registration number; staff numbers (e.g. STAFF-001) are free-form.
+  const rawId = String(req.body.studentId || '').trim();
+  const studentId = role === 'Student' ? checkRegNumber(rawId) : rawId || null;
   const [taken] = await connection.query('SELECT user_id FROM users WHERE (email = ? OR (? IS NOT NULL AND student_id = ?)) AND user_id != ?', [email, studentId, studentId, user.user_id]);
   if (taken.length) throw userError('That email or registration number is already used by another account.', 409);
   if (Number(user.user_id) === Number(req.user.userId) && role !== 'Admin') throw userError('You cannot remove your own administrator role.');

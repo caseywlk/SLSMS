@@ -1067,3 +1067,15 @@ p { margin: 0; }
 .scan-code-form { display: flex; align-items: flex-end; gap: 8px; width: 100%; text-align: left; }
 .scan-code-form label { display: grid; flex: 1; gap: 6px; color: var(--ink-2); font-size: 13px; font-weight: 700; }
 .scan-code-form input { width: 100%; min-height: 44px; padding: 10px 13px; border: 1px solid var(--line-2); border-radius: var(--radius-sm); color: var(--ink); background: var(--surface); font: inherit; text-transform: uppercase; }
+
+.scan-taken { display: grid; justify-items: center; gap: 4px; width: 100%; padding: 16px; color: var(--seat-booked-ink); border: 1px solid var(--seat-booked-line); border-radius: var(--radius); background: var(--seat-booked); }
+.scan-taken .ui-icon { width: 28px; height: 28px; }
+.scan-taken strong { font-size: 18px; }
+.scan-taken span { font-size: 14px; font-weight: 600; }
+
+.auth-form .field-hint { display: block; margin-top: 4px; color: var(--ink-3); font-size: 12.5px; font-weight: 500; }
+
+/* ---------- Survey busy hours (settings) ---------- */
+.survey-fieldset .survey-hours { display: grid; grid-column: 1 / -1; grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); gap: 8px; }
+.survey-hours label { display: grid; gap: 4px; color: var(--ink-3); font-size: 12px; font-weight: 700; }
+.survey-hours input { width: 100%; min-height: 38px; padding: 6px 8px; }

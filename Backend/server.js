@@ -8,6 +8,7 @@ dotenv.config();
 
 const db = require('./config/db');
 const { bootstrapDatabase, maintainBookings, refreshDemandProfiles } = require('./services/library');
+const { removeSampleData } = require('./scripts/remove-sample-data');
 
 const app = express();
 
@@ -56,6 +57,8 @@ async function startServer() {
     console.log(`Connecting to MySQL at ${process.env.DB_HOST || '(DB_HOST not set)'}:${process.env.DB_PORT || 3306}, database ${process.env.DB_NAME || '(DB_NAME not set)'}`);
     await waitForDatabase();
     await bootstrapDatabase();
+    // Made-up "sample week" records from an earlier version are removed, so seat values come only from real use.
+    await removeSampleData().then((removed) => removed && console.log(`Removed ${removed} made-up sample bookings.`)).catch((error) => console.error('Sample data not removed:', error.message));
     await maintainBookings();
     cron.schedule('* * * * *', () => maintainBookings().catch((error) => console.error('Booking maintenance failed:', error.message)));
     // Demand profiles are rebuilt once a day (02:15), plus once at start-up so new deployments have data.

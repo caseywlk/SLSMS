@@ -94,7 +94,20 @@ async function scanState(studentId, seatCode) {
     FROM bookings b JOIN seats s ON s.seat_id = b.seat_id LEFT JOIN camera_seat_state c ON c.seat_id = b.seat_id
     WHERE b.user_id = ? AND b.seat_id = ? AND b.status IN ('upcoming', 'active') ORDER BY b.status = 'active' DESC LIMIT 1`, [rules.arrivalWindow, studentId, seat.seat_id]);
   const seatInfo = { id: seat.seat_id, code: seat.seat_code, floor: seat.floor, zone: seat.layout_zone };
-  if (!booking) return { seat: seatInfo, booking: null, actions: [], message: `You do not have a booking for ${seat.seat_code}. Book it from the floor plan first${seat.status === 'available' ? ' — it is free right now' : ''}.` };
+  if (!booking) {
+    if (seat.status === 'out_of_service') return { seat: seatInfo, booking: null, actions: [], takenBy: null, message: `${seat.seat_code} is out of service at the moment. Please choose another seat.` };
+    // Someone else holds this seat: say who (a student or a lecturer/staff member, never their name) and until when.
+    const [[other]] = await db.query(`SELECT b.status, u.role, DATE_FORMAT(b.session_end, '%H:%i') AS ends_at, DATE_FORMAT(COALESCE(b.hold_from, b.created_at), '%H:%i') AS starts_at
+      FROM bookings b JOIN users u ON u.user_id = b.user_id
+      WHERE b.seat_id = ? AND b.user_id <> ? AND (b.status = 'active' OR (b.status = 'upcoming' AND COALESCE(b.hold_from, b.created_at) <= TIMESTAMPADD(MINUTE, ${QUEUE_WINDOW_SQL}, NOW())))
+      ORDER BY b.status = 'active' DESC LIMIT 1`, [seat.seat_id, studentId]);
+    if (other) {
+      const who = other.role === 'Student' ? 'student' : 'lecturer';
+      const whoText = who === 'student' ? 'another student' : 'a lecturer';
+      return { seat: seatInfo, booking: null, actions: [], takenBy: { who, status: other.status, endsAt: other.ends_at, startsAt: other.starts_at }, message: other.status === 'active' ? `${seat.seat_code} is booked by ${whoText} and in use until ${other.ends_at}. Please choose another seat, or reserve this one next from the floor plan when it is almost free.` : `${seat.seat_code} is booked by ${whoText}, who is on the way (reserved from ${other.starts_at}). Please choose another seat.` };
+    }
+    return { seat: seatInfo, booking: null, actions: [], takenBy: null, message: `You do not have a booking for ${seat.seat_code}. It is free right now — book it from the floor plan first, then scan again to check in.` };
+  }
   if (booking.status === 'upcoming') {
     const ready = Boolean(Number(booking.can_check_in));
     return { seat: seatInfo, booking: format(booking), actions: ready ? ['checkin'] : [], message: ready ? `Your reservation for ${seat.seat_code} is ready. Check in to start your session.` : `Your booking for ${seat.seat_code} starts at ${String(booking.hold_from || booking.created_at).slice(11, 16)}. Check-in opens ${rules.arrivalWindow} minutes before.` };

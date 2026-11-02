@@ -8,7 +8,7 @@ const seatFields = "s.seat_id AS id, s.seat_code AS code, s.section, s.floor, s.
 // The current session, plus a reservation that starts within the almost-free window (reserve next, or an advance booking about to begin).
 const seatJoins = "LEFT JOIN bookings b ON b.seat_id = s.seat_id AND b.status = 'active' LEFT JOIN bookings n ON n.seat_id = s.seat_id AND n.status = 'upcoming' AND COALESCE(n.hold_from, n.created_at) <= TIMESTAMPADD(MINUTE, ?, NOW())";
 // Demand at the requested time, seat ratings, the next later reservation, and whether a session of the requested length fits.
-// maxSessionMinutes comes from the daily popularity ranking (sessionLimitFor); before there is enough history, the middle of the scale.
+// maxSessionMinutes comes from the daily popularity ranking (sessionLimitFor); before there is enough history, the longest session.
 const insightFields = `p.demand_score AS demandScore, p.sentiment_score AS sentimentScore, p.popularity_score AS popularityScore, p.popularity_rank AS popularityRank,
   CASE WHEN ? THEN COALESCE(p.session_limit_minutes, ?) ELSE ? END AS maxSessionMinutes,
   fb.avgRating, fb.ratingCount, fb.returnRate,
@@ -26,7 +26,6 @@ const staffJoin = 'LEFT JOIN users ub ON ub.user_id = COALESCE(b.user_id, n.user
 const isStaffRequest = (req) => ['librarian', 'admin'].includes(req.user?.role);
 
 const toNumber = (value) => (value === null || value === undefined ? null : Number(value));
-const middleOfScale = (rules) => Math.round((rules.sessionMin + rules.sessionMax) / 2 / 15) * 15;
 const formatSeat = (seat) => ({
   ...seat,
   demandScore: toNumber(seat.demandScore),
@@ -52,7 +51,7 @@ router.get('/', verifyToken, async (req, res, next) => {
     const duration = Math.max(30, Math.min(600, Number.parseInt(req.query.duration, 10) || rules.sessionDuration));
     const filters = ['s.is_enabled = 1'];
     // Placeholder order: insight fields (3 + 1 + 4), then the reservation join (1), then the demand join (2).
-    const values = [ready ? 1 : 0, rules.sessionMax, middleOfScale(rules), rules.sessionWarning, at, duration + rules.arrivalWindow, at, at, rules.sessionWarning, at, at];
+    const values = [ready ? 1 : 0, rules.sessionMax, rules.sessionMax, rules.sessionWarning, at, duration + rules.arrivalWindow, at, at, rules.sessionWarning, at, at];
     if (req.query.floor) { filters.push('s.floor = ?'); values.push(Number(req.query.floor)); }
     if (req.query.section) { filters.push('s.section = ?'); values.push(req.query.section); }
     if (req.query.socket === 'true') filters.push('s.has_socket = 1');
@@ -75,6 +74,21 @@ router.get('/', verifyToken, async (req, res, next) => {
 
 // Typical demand by hour for a weekday (0 = Sunday, default today), to show when the library is busy.
 // With ?hour=H it also returns each seat's demand and sentiment for that hour.
+// Survey answers as hourly busy-times rows, limited to opening hours.
+function surveyHours(rules) {
+  let survey = {};
+  try { survey = JSON.parse(rules.surveyBusyHours || '{}'); } catch {}
+  const open = Number(rules.libraryOpen.slice(0, 2));
+  const closeHour = Number(rules.libraryClose.slice(0, 2));
+  const close = closeHour <= open ? 24 : closeHour;
+  const hours = [];
+  for (let hour = open; hour < close; hour += 1) {
+    const share = Math.min(100, Math.max(0, Number(survey[hour]) || 0)) / 100;
+    hours.push({ hour, demand: share, busySeats: 0, quietSeats: 0, seats: 1 });
+  }
+  return hours;
+}
+
 router.get('/demand', verifyToken, async (req, res, next) => {
   try {
     const rules = bookingRules(await settings());
@@ -90,7 +104,13 @@ router.get('/demand', verifyToken, async (req, res, next) => {
       thresholds: { high: rules.highDemandThreshold, low: rules.lowDemandThreshold },
       lastUpdated: updated.lastUpdated,
       hours: hours.map((row) => ({ hour: Number(row.hour), demand: Number(row.demand), busySeats: Number(row.busySeats), quietSeats: Number(row.quietSeats), seats: Number(row.seats) })),
+      source: 'bookings',
     };
+    // Until there is a week of real bookings, busy times come from the student survey (when students like to study).
+    if (!response.ready) {
+      response.source = 'survey';
+      response.hours = surveyHours(rules);
+    }
     if (req.query.hour !== undefined) {
       const [seats] = await db.query('SELECT seat_id AS seatId, demand_score AS demandScore, sentiment_score AS sentimentScore, sample_count AS sampleCount FROM seat_demand_profile WHERE day_of_week = ? AND hour_of_day = ?', [day, Number.parseInt(req.query.hour, 10) || 0]);
       response.seats = seats.map((seat) => ({ seatId: seat.seatId, demandScore: Number(seat.demandScore), sentimentScore: Number(seat.sentimentScore), sampleCount: Number(seat.sampleCount) }));
@@ -109,7 +129,7 @@ router.get('/:id', verifyToken, async (req, res, next) => {
   try {
     const rules = bookingRules(await settings());
     const ready = await demandProfileReady();
-    const [rows] = await db.query(`SELECT ${seatFields}, ${insightFields} FROM seats s ${seatJoins} ${insightJoins} WHERE s.seat_id = ? AND s.is_enabled = 1`, [ready ? 1 : 0, rules.sessionMax, middleOfScale(rules), rules.sessionWarning, null, rules.sessionDuration + rules.arrivalWindow, null, null, rules.sessionWarning, null, null, req.params.id]);
+    const [rows] = await db.query(`SELECT ${seatFields}, ${insightFields} FROM seats s ${seatJoins} ${insightJoins} WHERE s.seat_id = ? AND s.is_enabled = 1`, [ready ? 1 : 0, rules.sessionMax, rules.sessionMax, rules.sessionWarning, null, rules.sessionDuration + rules.arrivalWindow, null, null, rules.sessionWarning, null, null, req.params.id]);
     if (!rows.length) return res.status(404).json({ error: 'Seat not found.' });
     res.json({ seat: formatSeat(rows[0]) });
   } catch (error) { next(error); }

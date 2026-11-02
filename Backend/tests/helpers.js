@@ -36,6 +36,7 @@ async function setUp(databaseName) {
 
   const app = express();
   app.use(express.json());
+  app.use('/api/auth', require(path.join(backend, 'routes/auth')));
   app.use('/api/seats', require(path.join(backend, 'routes/seats')));
   app.use('/api/bookings', require(path.join(backend, 'routes/bookings')));
   app.use('/api/admin', require(path.join(backend, 'routes/admin')));

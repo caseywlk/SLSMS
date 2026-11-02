@@ -13,6 +13,9 @@ const defaults = {
   away_minutes_some: '15',
   away_minutes_busy: '10',
   library_networks: '',
+  // MUBAS library survey (40 students), "What time of day do you usually visit the library?": morning 8-12 21 (53%),
+  // afternoon 12-17 16 (40%), evening after 17 10 (25%). Used for busy times until there is a week of real bookings.
+  survey_busy_hours: '{"7":0,"8":53,"9":53,"10":53,"11":53,"12":40,"13":40,"14":40,"15":40,"16":40,"17":25,"18":25,"19":25,"20":25,"21":25,"22":25,"23":25}',
   session_min_minutes: '60',
   session_max_minutes: '240',
   library_open: '07:00',
@@ -47,6 +50,7 @@ function bookingRules(config) {
     awayBusy: minutes(config.away_minutes_busy, 10),
     // Networks (IP prefixes or CIDR ranges) a phone must be on to check in by QR at a seat without a camera. Empty: any network.
     libraryNetworks: String(config.library_networks || '').trim(),
+    surveyBusyHours: String(config.survey_busy_hours || '{}'),
     // Popularity-ranked session limits: most wanted seats get sessionMin, least wanted sessionMax.
     sessionMin: minutes(config.session_min_minutes, 60),
     sessionMax: minutes(config.session_max_minutes, 240),
@@ -116,8 +120,8 @@ async function demandProfileReady(connection = db) {
 // on a sliding scale between session_min_minutes (1 h) and session_max_minutes (4 h).
 const roundToStep = (value) => Math.round(value / DURATION_STEP_MINUTES) * DURATION_STEP_MINUTES;
 async function sessionLimitFor(connection, seatId, at, rules) {
-  const middle = roundToStep((rules.sessionMin + rules.sessionMax) / 2);
-  if (!await demandProfileReady(connection)) return { minutes: middle, topPercent: null, reason: 'default' };
+  // Until there is a week of real bookings nothing is known about any seat, so every seat gets the longest session.
+  if (!await demandProfileReady(connection)) return { minutes: rules.sessionMax, topPercent: null, reason: 'default' };
   const [[profile]] = await connection.query('SELECT session_limit_minutes, popularity_rank, popularity_score FROM seat_demand_profile WHERE seat_id = ? AND day_of_week = DAYOFWEEK(?) - 1 AND hour_of_day = HOUR(?)', [seatId, at, at]);
   if (!profile || profile.session_limit_minutes === null) return { minutes: rules.sessionMax, topPercent: null, reason: 'quiet' };
   const minutes = Number(profile.session_limit_minutes);
@@ -136,52 +140,56 @@ async function recordDemandSignal(seatId, type) {
 }
 
 // Rebuilds seat_demand_profile from completed bookings and seat feedback (run daily).
-// demand_score: share of the last 4 weeks in which the seat was in use at that weekday and hour.
+// demand_score: share of the last 4 weeks (or fewer, while history is shorter) in which the seat was in use at that weekday and hour.
 // sentiment_score: average of rating (scaled 0-1, weight 0.7) and would-return (weight 0.3) over 90 days.
 async function refreshDemandProfiles() {
   const rules = bookingRules(await settings());
   const openHour = Math.floor(timeToMinutes(rules.libraryOpen) / 60);
   const closeHour = Math.min(24, Math.ceil(closingMinutes(rules) / 60));
-  const weeks = DEMAND_LOOKBACK_DAYS / 7;
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
+    // Average over the weeks of history the library actually has (up to 4), so a new library with one week of data is not under-counted.
+    const [[history]] = await connection.query("SELECT COUNT(DISTINCT DATE(session_start)) AS days, DATEDIFF(CURDATE(), MIN(DATE(session_start))) AS span FROM bookings WHERE status = 'completed' AND session_start >= CURDATE() - INTERVAL ? DAY", [DEMAND_LOOKBACK_DAYS]);
+    const weeks = Math.min(DEMAND_LOOKBACK_DAYS / 7, Math.max(1, Math.ceil(Number(history.span || 0) / 7)));
     await connection.query('DELETE FROM seat_demand_profile');
     await connection.query(`INSERT INTO seat_demand_profile (seat_id, day_of_week, hour_of_day, demand_score, sentiment_score, sample_count) SELECT s.seat_id, d.n, h.n, 0, 0, 0 FROM seats s JOIN (${HOURS_SQL}) d ON d.n <= 6 JOIN (${HOURS_SQL}) h ON h.n >= ? AND h.n < ? WHERE s.is_enabled = 1`, [openHour, closeHour]);
-    await connection.query(`UPDATE seat_demand_profile p JOIN (
+    // The figures below are worked out once with INSERT ... SELECT and merged into the profile rows (fast even with
+    // many thousands of bookings; an UPDATE joined to the same query re-ran it for every profile row).
+    const openSeat = 'b.seat_id IN (SELECT seat_id FROM seats WHERE is_enabled = 1)';
+    // Hours a booking touches, counted from check-in to check-out (or the end of the session).
+    const sessionHours = (extraMinutes) => `FROM bookings b
+        LEFT JOIN (SELECT booking_id, MAX(checkout_time) AS checkout_time FROM checkins GROUP BY booking_id) c ON c.booking_id = b.booking_id
+        JOIN (${HOURS_SQL}) h ON h.n >= ${Number(openHour)} AND h.n < ${Number(closeHour)}
+          AND b.session_start < TIMESTAMP(DATE(b.session_start), MAKETIME(h.n, 0, 0)) + INTERVAL ${Number(extraMinutes)} MINUTE
+          AND COALESCE(c.checkout_time, b.session_end) > TIMESTAMP(DATE(b.session_start), MAKETIME(h.n, 0, 0))
+        WHERE b.status = 'completed' AND b.session_start >= CURDATE() - INTERVAL ${DEMAND_LOOKBACK_DAYS} DAY AND ${openSeat}
+        GROUP BY b.seat_id, dow, hr`;
+    await connection.query(`INSERT INTO seat_demand_profile (seat_id, day_of_week, hour_of_day, demand_score, sample_count)
+      SELECT seat_id, dow, hr, LEAST(1, days_used / ?), samples FROM (
         SELECT b.seat_id, DAYOFWEEK(b.session_start) - 1 AS dow, h.n AS hr, COUNT(DISTINCT DATE(b.session_start)) AS days_used, COUNT(*) AS samples
-        FROM bookings b
-        LEFT JOIN (SELECT booking_id, MAX(checkout_time) AS checkout_time FROM checkins GROUP BY booking_id) c ON c.booking_id = b.booking_id
-        JOIN (${HOURS_SQL}) h ON b.session_start < TIMESTAMP(DATE(b.session_start), MAKETIME(h.n, 0, 0)) + INTERVAL 1 HOUR
-          AND COALESCE(c.checkout_time, b.session_end) > TIMESTAMP(DATE(b.session_start), MAKETIME(h.n, 0, 0))
-        WHERE b.status = 'completed' AND b.session_start >= CURDATE() - INTERVAL ? DAY
-        GROUP BY b.seat_id, dow, hr
-      ) x ON x.seat_id = p.seat_id AND x.dow = p.day_of_week AND x.hr = p.hour_of_day
-      SET p.demand_score = LEAST(1, x.days_used / ?), p.sample_count = x.samples`, [DEMAND_LOOKBACK_DAYS, weeks]);
-    await connection.query(`UPDATE seat_demand_profile p JOIN (
+        ${sessionHours(60)}
+      ) x
+      ON DUPLICATE KEY UPDATE demand_score = VALUES(demand_score), sample_count = VALUES(sample_count)`, [weeks]);
+    await connection.query(`INSERT INTO seat_demand_profile (seat_id, day_of_week, hour_of_day, expected_people)
+      SELECT seat_id, dow, hr, bookings / ? FROM (
         SELECT b.seat_id, DAYOFWEEK(b.session_start) - 1 AS dow, h.n AS hr, COUNT(DISTINCT b.booking_id) AS bookings
+        ${sessionHours(rules.sessionMax)}
+      ) x
+      ON DUPLICATE KEY UPDATE expected_people = VALUES(expected_people)`, [weeks]);
+    // Rebook speed: how quickly the seat is taken again after a session ends (0 = not rebooked within 2 h, 1 = straight away).
+    await connection.query(`INSERT INTO seat_demand_profile (seat_id, day_of_week, hour_of_day, rebook_score)
+      SELECT x.seat_id, DAYOFWEEK(x.ended) - 1 AS dow, HOUR(x.ended) AS hr, AVG(1 - LEAST(COALESCE(x.gap, 120), 120) / 120) AS rebook
+      FROM (
+        SELECT b.seat_id, COALESCE(c.checkout_time, b.session_end) AS ended,
+          TIMESTAMPDIFF(MINUTE, COALESCE(c.checkout_time, b.session_end), (
+            SELECT MIN(n.session_start) FROM bookings n WHERE n.seat_id = b.seat_id AND n.booking_id <> b.booking_id AND n.status IN ('completed', 'active')
+              AND n.session_start >= COALESCE(c.checkout_time, b.session_end) AND DATE(n.session_start) = DATE(b.session_start))) AS gap
         FROM bookings b
         LEFT JOIN (SELECT booking_id, MAX(checkout_time) AS checkout_time FROM checkins GROUP BY booking_id) c ON c.booking_id = b.booking_id
-        JOIN (${HOURS_SQL}) h ON b.session_start < TIMESTAMP(DATE(b.session_start), MAKETIME(h.n, 0, 0)) + INTERVAL ? MINUTE
-          AND COALESCE(c.checkout_time, b.session_end) > TIMESTAMP(DATE(b.session_start), MAKETIME(h.n, 0, 0))
-        WHERE b.status = 'completed' AND b.session_start >= CURDATE() - INTERVAL ? DAY
-        GROUP BY b.seat_id, dow, hr
-      ) x ON x.seat_id = p.seat_id AND x.dow = p.day_of_week AND x.hr = p.hour_of_day
-      SET p.expected_people = x.bookings / ?`, [rules.sessionMax, DEMAND_LOOKBACK_DAYS, weeks]);
-    // Rebook speed: how quickly the seat is taken again after a session ends (0 = not rebooked within 2 h, 1 = straight away).
-    await connection.query(`UPDATE seat_demand_profile p JOIN (
-        SELECT x.seat_id, DAYOFWEEK(x.ended) - 1 AS dow, HOUR(x.ended) AS hr, AVG(1 - LEAST(COALESCE(x.gap, 120), 120) / 120) AS rebook
-        FROM (
-          SELECT b.seat_id, COALESCE(c.checkout_time, b.session_end) AS ended,
-            TIMESTAMPDIFF(MINUTE, COALESCE(c.checkout_time, b.session_end), (
-              SELECT MIN(n.session_start) FROM bookings n WHERE n.seat_id = b.seat_id AND n.booking_id <> b.booking_id AND n.status IN ('completed', 'active')
-                AND n.session_start >= COALESCE(c.checkout_time, b.session_end) AND DATE(n.session_start) = DATE(b.session_start))) AS gap
-          FROM bookings b
-          LEFT JOIN (SELECT booking_id, MAX(checkout_time) AS checkout_time FROM checkins GROUP BY booking_id) c ON c.booking_id = b.booking_id
-          WHERE b.status = 'completed' AND b.session_start >= CURDATE() - INTERVAL ? DAY
-        ) x GROUP BY x.seat_id, dow, hr
-      ) r ON r.seat_id = p.seat_id AND r.dow = p.day_of_week AND r.hr = p.hour_of_day
-      SET p.rebook_score = r.rebook`, [DEMAND_LOOKBACK_DAYS]);
+        WHERE b.status = 'completed' AND b.session_start >= CURDATE() - INTERVAL ? DAY AND ${openSeat}
+      ) x WHERE HOUR(x.ended) >= ? AND HOUR(x.ended) < ? GROUP BY x.seat_id, dow, hr
+      ON DUPLICATE KEY UPDATE rebook_score = VALUES(rebook_score)`, [DEMAND_LOOKBACK_DAYS, openHour, closeHour]);
     // Turned-away demand per week: refused booking attempts and "Find me a seat" picks.
     await connection.query(`UPDATE seat_demand_profile p JOIN (
         SELECT seat_id, DAYOFWEEK(created_at) - 1 AS dow, HOUR(created_at) AS hr, COUNT(*) / ? AS per_week
@@ -203,7 +211,6 @@ async function refreshDemandProfiles() {
       ) r ON r.seat_id = p.seat_id AND r.day_of_week = p.day_of_week AND r.hour_of_day = p.hour_of_day
       SET p.popularity_rank = r.pr,
         p.session_limit_minutes = ROUND((? - r.pr * LEAST(1, p.popularity_score / 0.7) * (? - ?)) / 15) * 15`, [rules.sessionMax, rules.sessionMax, rules.sessionMin]);
-    const [[history]] = await connection.query("SELECT COUNT(DISTINCT DATE(session_start)) AS days FROM bookings WHERE status = 'completed' AND session_start >= CURDATE() - INTERVAL ? DAY", [DEMAND_LOOKBACK_DAYS]);
     await connection.query("INSERT INTO system_settings (setting_key, setting_value) VALUES ('demand_profile_days', ?) ON DUPLICATE KEY UPDATE setting_value = ?", [String(history.days), String(history.days)]);
     await connection.commit();
     return { historyDays: Number(history.days), ready: Number(history.days) >= DEMAND_MIN_DAYS };

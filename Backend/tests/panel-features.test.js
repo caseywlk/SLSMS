@@ -104,7 +104,9 @@ run('Panel features: demand, dynamic limits, search, advance booking, feedback',
   check("refused booking attempts raise a rarely booked seat's rank (under 4 h)", Number(turned.m) < 240 && Number(turned.m) > 150, JSON.stringify(turned));
   await db.query("UPDATE system_settings SET setting_value = '3' WHERE setting_key = 'demand_profile_days'");
   limit = await limitAtCheckin('GF-111');
-  check('under 7 days of history: the middle of the scale (2 h 30)', limit.minutes === 150, JSON.stringify(limit));
+  check('under 7 days of real history: every seat gets the longest session (4 h)', limit.minutes === 240 && limit.reason === 'default', JSON.stringify(limit));
+  r = await call('GET', '/seats/demand', [await addStudent('SURVEY'), 'student']);
+  check('under 7 days of real history: busy times come from the student survey', r.body.source === 'survey' && r.body.hours.some((hour) => hour.demand > 0), JSON.stringify(r.body).slice(0, 200));
   await db.query("UPDATE system_settings SET setting_value = '7' WHERE setting_key = 'demand_profile_days'");
   r = await call('POST', '/bookings', [await addStudent('REFUSED'), 'student'], { seatId: await seatId('GF-109') });
   const [[signal]] = await db.query("SELECT COUNT(*) AS n FROM seat_demand_signals WHERE seat_id = ? AND signal_type = 'refused' AND created_at >= NOW() - INTERVAL 1 MINUTE", [await seatId('GF-109')]);
