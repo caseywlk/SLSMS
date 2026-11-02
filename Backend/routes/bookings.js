@@ -1,7 +1,7 @@
 const express = require('express');
 const db = require('../config/db');
 const { requireRole, verifyToken } = require('../middleware/auth');
-const { audit, bookingRules, createImmediateBooking, notify, notifyNextInQueue, settings, syncSeatStatus } = require('../services/library');
+const { audit, awayAllowance, bookingRules, checkInBooking, checkOutBooking, checkPresence, createImmediateBooking, notify, notifyNextInQueue, promptFeedback, recordDemandSignal, sessionLimitFor, settings, statusError, syncSeatStatus, CAMERA_STALE_SECONDS, QUEUE_WINDOW_SQL, WANTING_SQL } = require('../services/library');
 
 const router = express.Router();
 const format = (row) => ({
@@ -16,14 +16,18 @@ const format = (row) => ({
   createdAt: row.created_at,
   holdFrom: row.hold_from || row.created_at,
   extendedMinutes: Number(row.extended_minutes || 0),
+  sessionLimitMinutes: row.session_limit_minutes === null || row.session_limit_minutes === undefined ? null : Number(row.session_limit_minutes),
+  requestedMinutes: row.requested_minutes === null || row.requested_minutes === undefined ? null : Number(row.requested_minutes),
+  hasFeedback: Boolean(Number(row.has_feedback || 0)),
   nextBooked: Boolean(Number(row.next_booked || 0)),
   checkinWarningSent: Boolean(row.checkin_warning_sent),
-  sessionWarningSent: Boolean(row.session_warning_sent)
+  sessionWarningSent: Boolean(row.session_warning_sent),
+  autoCheckoutAt: row.auto_checkout_at || null
 });
 
 router.get('/my', verifyToken, requireRole('student'), async (req, res, next) => {
   try {
-    const [rows] = await db.query("SELECT b.*, s.seat_code, s.section, s.floor, EXISTS (SELECT 1 FROM bookings n WHERE n.seat_id = b.seat_id AND n.status = 'upcoming' AND n.booking_id <> b.booking_id) AS next_booked FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.user_id = ? ORDER BY b.session_start DESC", [req.user.userId]);
+    const [rows] = await db.query(`SELECT b.*, s.seat_code, s.section, s.floor, EXISTS (SELECT 1 FROM bookings n WHERE n.seat_id = b.seat_id AND n.status = 'upcoming' AND n.booking_id <> b.booking_id AND COALESCE(n.hold_from, n.created_at) <= TIMESTAMPADD(MINUTE, ${QUEUE_WINDOW_SQL}, b.session_end)) AS next_booked, EXISTS (SELECT 1 FROM seat_feedback f WHERE f.booking_id = b.booking_id) AS has_feedback FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.user_id = ? ORDER BY b.session_start DESC`, [req.user.userId]);
     res.json({ bookings: rows.map(format) });
   } catch (error) { next(error); }
 });
@@ -32,9 +36,12 @@ router.post('/', verifyToken, requireRole('student'), async (req, res, next) => 
   try {
     const seatId = Number(req.body.seatId);
     if (!seatId) return res.status(400).json({ error: 'Select a valid seat first.' });
-    const booking = await createImmediateBooking({ studentId: req.user.userId, seatId, performedByUserId: req.user.userId });
+    // holdFrom: omit (or "now") to book immediately, or a "YYYY-MM-DDTHH:MM" slot today/tomorrow.
+    const holdFrom = req.body.holdFrom && req.body.holdFrom !== 'now' ? req.body.holdFrom : null;
+    const booking = await createImmediateBooking({ studentId: req.user.userId, seatId, performedByUserId: req.user.userId, holdFrom, durationMinutes: req.body.durationMinutes ?? null });
     res.status(201).json({ booking });
   } catch (error) {
+    if (error.seatTaken) await recordDemandSignal(Number(req.body.seatId), 'refused');
     res.status(error.status || 500).json({ error: error.message || 'Could not create booking.' });
   }
 });
@@ -56,61 +63,73 @@ router.delete('/:id', verifyToken, requireRole('student'), async (req, res, next
   } finally { connection.release(); }
 });
 
-router.post('/:id/checkin', verifyToken, requireRole('librarian', 'admin'), async (req, res, next) => {
-  const rules = bookingRules(await settings());
-  const arrivalLimit = rules.arrivalWindow + rules.releaseWarning;
-  const connection = await db.getConnection();
+router.post('/:id/checkin', verifyToken, requireRole('librarian', 'admin'), async (req, res) => {
   try {
-    await connection.beginTransaction();
-    const [rows] = await connection.query('SELECT b.*, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.booking_id = ? FOR UPDATE', [req.params.id]);
-    if (!rows.length || rows[0].status !== 'upcoming') throw Object.assign(new Error('This reservation cannot be checked in.'), { status: 400 });
-    const [inUse] = await connection.query("SELECT session_end FROM bookings WHERE seat_id = ? AND status = 'active' AND booking_id <> ? FOR UPDATE", [rows[0].seat_id, req.params.id]);
-    if (inUse.length) throw Object.assign(new Error(`${rows[0].seat_code} is still in use until ${String(inUse[0].session_end).slice(11, 16)}. Check out the current student first.`), { status: 409 });
-    const [checkedIn] = await connection.query(`UPDATE bookings SET status = 'active', session_start = NOW(), session_end = CASE WHEN NOW() <= DATE_ADD(COALESCE(hold_from, created_at), INTERVAL ${rules.arrivalWindow} MINUTE) THEN TIMESTAMPADD(MINUTE, ?, NOW()) ELSE TIMESTAMPADD(MINUTE, ?, COALESCE(hold_from, created_at)) END WHERE booking_id = ? AND status = 'upcoming' AND DATE_ADD(COALESCE(hold_from, created_at), INTERVAL ${arrivalLimit} MINUTE) > NOW()`, [rules.sessionDuration, rules.sessionDuration + rules.arrivalWindow, req.params.id]);
-    if (!checkedIn.affectedRows) {
-      await connection.query("UPDATE bookings SET status = 'no-show' WHERE booking_id = ?", [req.params.id]);
-      await syncSeatStatus(connection, rows[0].seat_id);
-      await notify(connection, rows[0].user_id, req.params.id, 'release', `Your reservation for ${rows[0].seat_code} was released because the desk check-in window expired.`);
-      await connection.commit();
-      return res.status(409).json({ error: 'The desk check-in window has expired; this seat has been released.' });
-    }
-    // Checking in at a new seat ends the student's previous session and hands that seat to whoever is next.
-    const [previous] = await connection.query("SELECT b.booking_id, b.seat_id, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.user_id = ? AND b.status = 'active' AND b.booking_id <> ? FOR UPDATE", [rows[0].user_id, req.params.id]);
-    for (const old of previous) {
-      await connection.query("UPDATE bookings SET status = 'completed' WHERE booking_id = ?", [old.booking_id]);
-      await connection.query('UPDATE checkins SET checkout_time = NOW() WHERE booking_id = ? AND checkout_time IS NULL', [old.booking_id]);
-      await syncSeatStatus(connection, old.seat_id);
-      await notifyNextInQueue(connection, old.seat_id);
-      await audit(connection, req.user.userId, 'SEAT_MOVED', 'bookings', old.booking_id, `${old.seat_code} -> ${rows[0].seat_code}`);
-    }
-    await connection.query("UPDATE seats SET status = 'occupied' WHERE seat_id = ?", [rows[0].seat_id]);
-    await connection.query('INSERT INTO checkins (checkin_time, checked_in_by, booking_id) VALUES (NOW(), ?, ?)', [req.user.userId, req.params.id]);
-    await audit(connection, req.user.userId, 'DESK_CHECKIN', 'bookings', req.params.id, rows[0].seat_code);
-    await connection.commit();
-    res.json({ message: 'Student checked in successfully.' });
+    const result = await checkInBooking({ bookingId: req.params.id, actorId: req.user.userId, source: 'desk' });
+    res.json({ message: `Student checked in for ${result.sessionMinutes} minutes.`, ...result });
   } catch (error) {
-    await connection.rollback();
     res.status(error.status || 500).json({ error: error.message || 'Could not check in this student.' });
-  } finally { connection.release(); }
+  }
 });
 
-router.post('/:id/checkout', verifyToken, requireRole('librarian', 'admin'), async (req, res, next) => {
-  const connection = await db.getConnection();
+router.post('/:id/checkout', verifyToken, requireRole('librarian', 'admin'), async (req, res) => {
   try {
-    await connection.beginTransaction();
-    const [rows] = await connection.query('SELECT b.*, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.booking_id = ? FOR UPDATE', [req.params.id]);
-    if (!rows.length || rows[0].status !== 'active') throw Object.assign(new Error('This reservation cannot be checked out.'), { status: 400 });
-    await connection.query("UPDATE bookings SET status = 'completed' WHERE booking_id = ?", [req.params.id]);
-    await syncSeatStatus(connection, rows[0].seat_id);
-    await notifyNextInQueue(connection, rows[0].seat_id);
-    await connection.query('UPDATE checkins SET checkout_time = NOW() WHERE booking_id = ? AND checkout_time IS NULL', [req.params.id]);
-    await audit(connection, req.user.userId, 'DESK_CHECKOUT', 'bookings', req.params.id, rows[0].seat_code);
-    await connection.commit();
+    await checkOutBooking({ bookingId: req.params.id, actorId: req.user.userId, source: 'desk' });
     res.json({ message: 'Student checked out successfully.' });
   } catch (error) {
-    await connection.rollback();
     res.status(error.status || 500).json({ error: error.message || 'Could not check out this student.' });
-  } finally { connection.release(); }
+  }
+});
+
+// ---------- QR code at the seat ----------
+// What the student can do at a scanned seat: check in (their reservation is due), say "I'm back" or check out (their session).
+async function scanState(studentId, seatCode) {
+  const rules = bookingRules(await settings());
+  const [[seat]] = await db.query('SELECT seat_id, seat_code, floor, layout_zone, status FROM seats WHERE seat_code = ? AND is_enabled = 1', [String(seatCode || '').trim().toUpperCase()]);
+  if (!seat) throw statusError('This QR code does not match a seat in the library.', 404);
+  const [[booking]] = await db.query(`SELECT b.*, s.seat_code, s.section, s.floor, COALESCE(b.hold_from, b.created_at) <= TIMESTAMPADD(MINUTE, ?, NOW()) AS can_check_in,
+      c.is_occupied AS camera_occupied, TIMESTAMPDIFF(SECOND, c.last_seen, NOW()) AS camera_age,
+      TIMESTAMPDIFF(SECOND, GREATEST(c.state_since, COALESCE(b.session_start, c.state_since), COALESCE(b.away_reset_at, c.state_since)), NOW()) AS seconds_away,
+      ${WANTING_SQL('b.seat_id')} AS wanting
+    FROM bookings b JOIN seats s ON s.seat_id = b.seat_id LEFT JOIN camera_seat_state c ON c.seat_id = b.seat_id
+    WHERE b.user_id = ? AND b.seat_id = ? AND b.status IN ('upcoming', 'active') ORDER BY b.status = 'active' DESC LIMIT 1`, [rules.arrivalWindow, studentId, seat.seat_id]);
+  const seatInfo = { id: seat.seat_id, code: seat.seat_code, floor: seat.floor, zone: seat.layout_zone };
+  if (!booking) return { seat: seatInfo, booking: null, actions: [], message: `You do not have a booking for ${seat.seat_code}. Book it from the floor plan first${seat.status === 'available' ? ' — it is free right now' : ''}.` };
+  if (booking.status === 'upcoming') {
+    const ready = Boolean(Number(booking.can_check_in));
+    return { seat: seatInfo, booking: format(booking), actions: ready ? ['checkin'] : [], message: ready ? `Your reservation for ${seat.seat_code} is ready. Check in to start your session.` : `Your booking for ${seat.seat_code} starts at ${String(booking.hold_from || booking.created_at).slice(11, 16)}. Check-in opens ${rules.arrivalWindow} minutes before.` };
+  }
+  const watched = booking.camera_age !== null && Number(booking.camera_age) <= CAMERA_STALE_SECONDS;
+  const away = watched && !Number(booking.camera_occupied) ? { minutes: Math.floor(Number(booking.seconds_away) / 60), allowance: awayAllowance(booking.wanting, rules) } : null;
+  return { seat: seatInfo, booking: format(booking), away, actions: ['back', 'checkout'], message: away ? `The camera has not seen you at ${seat.seat_code} for ${away.minutes} min (allowed: ${away.allowance} min). Tap "I'm back" if you are at your seat.` : `You are checked in at ${seat.seat_code}. Scan here again whenever you step away and come back, or check out when you leave.` };
+}
+
+router.get('/scan/:seatCode', verifyToken, requireRole('student'), async (req, res) => {
+  try { res.json(await scanState(req.user.userId, req.params.seatCode)); } catch (error) { res.status(error.status || 500).json({ error: error.message }); }
+});
+
+router.post('/scan/:seatCode', verifyToken, requireRole('student'), async (req, res) => {
+  try {
+    const state = await scanState(req.user.userId, req.params.seatCode);
+    const action = String(req.body.action || '');
+    if (!state.booking || !state.actions.includes(action)) throw statusError(state.message, 409);
+    if (action === 'checkin') {
+      const result = await checkInBooking({ bookingId: state.booking.id, actorId: req.user.userId, source: 'qr', studentId: req.user.userId, ip: req.ip });
+      return res.json({ message: `Checked in at ${result.seatCode} for ${result.sessionMinutes} minutes. Enjoy your study session.`, ...result });
+    }
+    if (action === 'checkout') {
+      await checkOutBooking({ bookingId: state.booking.id, actorId: req.user.userId, source: 'qr', studentId: req.user.userId });
+      return res.json({ message: `Checked out of ${state.seat.code}. Thank you — the seat is free for the next student.` });
+    }
+    // "I'm back": the phone must be on the library network (if one is set), then the away clock restarts.
+    const rules = bookingRules(await settings());
+    await checkPresence(db, state.seat.id, req.ip, rules, { needCamera: false });
+    await db.query('UPDATE bookings SET away_reset_at = NOW(), away_warned_for = NULL WHERE booking_id = ? AND status = \'active\'', [state.booking.id]);
+    await audit(db, req.user.userId, 'QR_BACK', 'bookings', state.booking.id, state.seat.code);
+    res.json({ message: `Welcome back to ${state.seat.code}. Your away timer has been reset.` });
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || 'Could not complete this scan.' });
+  }
 });
 
 // Adds study time in the final minutes of a session, only when nobody has reserved the seat next.
@@ -126,13 +145,16 @@ router.post('/:id/extend', verifyToken, requireRole('student', 'librarian', 'adm
     const booking = rows[0];
     if (!booking || (req.user.role === 'student' && Number(booking.user_id) !== Number(req.user.userId))) throw Object.assign(new Error('Booking not found.'), { status: 404 });
     if (booking.status !== 'active') throw Object.assign(new Error('Only a checked-in session can be extended.'), { status: 400 });
-    const allowance = rules.maxExtension - Number(booking.extended_minutes || 0);
-    if (allowance <= 0) throw Object.assign(new Error(`This session already has the maximum ${rules.maxExtension} extra minutes.`), { status: 409 });
+    const [[clock]] = await connection.query('SELECT NOW() AS now');
+    const limitNow = await sessionLimitFor(connection, booking.seat_id, clock.now, rules);
+    const allowance = limitNow.minutes - Number(booking.extended_minutes || 0);
+    if (allowance <= 0) throw Object.assign(new Error(`No more extra time can be added: this seat allows up to ${limitNow.minutes} extra minutes in total right now${limitNow.reason === 'popular' ? ' because it is in high demand' : ''}.`), { status: 409 });
     if (!Number.isInteger(requested) || requested < 1 || requested > allowance) throw Object.assign(new Error(`Choose up to ${allowance} extra minutes.`), { status: 400 });
     if (Number(booking.seconds_left) <= 0) throw Object.assign(new Error('This session has already ended.'), { status: 409 });
     if (Number(booking.seconds_left) > rules.extensionWindow * 60) throw Object.assign(new Error(`Extra time can be added during the last ${rules.extensionWindow} minutes of the session.`), { status: 409 });
-    const [next] = await connection.query("SELECT booking_id FROM bookings WHERE seat_id = ? AND status = 'upcoming' AND booking_id <> ? FOR UPDATE", [booking.seat_id, booking.booking_id]);
-    if (next.length) throw Object.assign(new Error('Another student has reserved this seat next, so this session cannot be extended.'), { status: 409 });
+    const [next] = await connection.query("SELECT DATE_FORMAT(COALESCE(hold_from, created_at), '%H:%i') AS starts_at, GREATEST(0, TIMESTAMPDIFF(MINUTE, ?, COALESCE(hold_from, created_at))) AS minutes_free FROM bookings WHERE seat_id = ? AND status = 'upcoming' AND booking_id <> ? AND COALESCE(hold_from, created_at) < TIMESTAMPADD(MINUTE, ?, ?) ORDER BY COALESCE(hold_from, created_at) LIMIT 1 FOR UPDATE", [booking.session_end, booking.seat_id, booking.booking_id, requested, booking.session_end]);
+    if (next.length && Number(next[0].minutes_free) <= 0) throw Object.assign(new Error('Another student has reserved this seat next, so this session cannot be extended.'), { status: 409 });
+    if (next.length) throw Object.assign(new Error(`This seat is booked from ${next[0].starts_at}. You can add up to ${next[0].minutes_free} minutes.`), { status: 409 });
     await connection.query('UPDATE bookings SET session_end = TIMESTAMPADD(MINUTE, ?, session_end), extended_minutes = extended_minutes + ?, session_warning_sent = 0 WHERE booking_id = ?', [requested, requested, booking.booking_id]);
     await connection.query("UPDATE seats SET status = 'occupied' WHERE seat_id = ? AND status = 'almostfree'", [booking.seat_id]);
     await notify(connection, booking.user_id, booking.booking_id, 'confirmation', `Your session at ${booking.seat_code} was extended by ${requested} minutes.`);
@@ -143,6 +165,33 @@ router.post('/:id/extend', verifyToken, requireRole('student', 'librarian', 'adm
   } catch (error) {
     await connection.rollback();
     res.status(error.status || 500).json({ error: error.message || 'Could not extend this session.' });
+  } finally { connection.release(); }
+});
+
+const FEEDBACK_TAGS = ['Good lighting', 'Quiet area', 'Near resources', 'Comfortable', 'Has socket', 'Good view'];
+
+// One rating per completed booking (enforced by the UNIQUE booking_id on seat_feedback).
+router.post('/:id/feedback', verifyToken, requireRole('student'), async (req, res) => {
+  const rating = Number(req.body.rating);
+  const tags = Array.isArray(req.body.tags) ? [...new Set(req.body.tags.map(String))] : [];
+  const wouldReturn = req.body.wouldReturn;
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) return res.status(400).json({ error: 'Choose a rating from 1 to 5 stars.' });
+  if (tags.some((tag) => !FEEDBACK_TAGS.includes(tag))) return res.status(400).json({ error: `Tags must be from: ${FEEDBACK_TAGS.join(', ')}.` });
+  if (typeof wouldReturn !== 'boolean') return res.status(400).json({ error: 'Say whether you would return to this seat.' });
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [rows] = await connection.query('SELECT b.booking_id, b.seat_id, b.user_id, b.status, s.seat_code FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.booking_id = ? AND b.user_id = ?', [req.params.id, req.user.userId]);
+    if (!rows.length) throw Object.assign(new Error('Booking not found.'), { status: 404 });
+    if (rows[0].status !== 'completed') throw Object.assign(new Error('You can rate a seat after your session has finished.'), { status: 400 });
+    await connection.query('INSERT INTO seat_feedback (booking_id, seat_id, user_id, rating, tags, would_return) VALUES (?, ?, ?, ?, ?, ?)', [rows[0].booking_id, rows[0].seat_id, req.user.userId, rating, tags.join(',') || null, wouldReturn]);
+    await audit(connection, req.user.userId, 'FEEDBACK_SUBMITTED', 'seat_feedback', rows[0].booking_id, `${rows[0].seat_code}: ${rating}/5${wouldReturn ? ', would return' : ''}`);
+    await connection.commit();
+    res.status(201).json({ message: 'Thanks for rating this seat.' });
+  } catch (error) {
+    await connection.rollback();
+    if (error.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'You have already rated this session.' });
+    res.status(error.status || 500).json({ error: error.message || 'Could not save your feedback.' });
   } finally { connection.release(); }
 });
 

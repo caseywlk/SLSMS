@@ -10,7 +10,9 @@ const pool = mysql.createPool({
   waitForConnections: true,
   connectionLimit: 10,
   queueLimit: 0,
-  dateStrings: true
+  dateStrings: true,
+  // Hosted databases (e.g. Aiven) require encrypted connections: set DB_SSL=true, and DB_SSL_CA to the provider's CA certificate.
+  ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: true, ...(process.env.DB_SSL_CA ? { ca: process.env.DB_SSL_CA.replace(/\\n/g, '\n') } : {}) } : undefined
 });
 
 // Booking times are stored with NOW(); pin the session clock so a hosted server in UTC matches Malawi time (e.g. DB_TIMEZONE=+02:00).

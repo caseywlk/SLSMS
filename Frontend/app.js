@@ -240,6 +240,15 @@ const state = {
   menuOpen: false,
   timersOpen: false,
   verification: null,
+  inbox: { threads: [], unread: 0 },
+  thread: null,
+  messageTo: null,
+  peopleResults: [],
+  scan: null,
+  qrSheet: null,
+  qrFloor: 1,
+  reportDays: 30,
+  mapColour: "status",
   pomodoro: { phase: "focus", secondsRemaining: null, running: false },
 };
 let pomodoroInterval = null;
@@ -278,6 +287,10 @@ const ICONS = {
   monitor:
     '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/>',
   shield: '<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/>',
+  message: '<path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8M8 12h5"/>',
+  qr: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM21 14v.01M14 21h.01M17 21h4v-4"/>',
+  star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3l-5.5 2.9 1-6.2L3 9.6l6.2-.9L12 3Z"/>',
+  spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>',
 };
 const icon = (name) =>
   `<svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ICONS.dot}</svg>`;
@@ -389,8 +402,16 @@ const isWaitingForSeat = (booking) =>
   booking?.status === "upcoming" &&
   booking.holdFrom &&
   dateValue(booking.holdFrom).getTime() > Date.now();
+// An advance booking (later today or tomorrow), as opposed to "reserve next", which starts within minutes.
+const isAdvanceBooking = (booking) =>
+  isWaitingForSeat(booking) &&
+  dateValue(booking.holdFrom) - dateValue(booking.createdAt) > (rules().sessionWarning + 5) * 60000;
+const holdLabel = (booking) => slotLabel(String(booking.holdFrom).slice(0, 16).replace(" ", "T"));
+const sessionLimitOf = (booking) => Number(booking?.sessionLimitMinutes) || longestSession();
 const bookingTimeText = (booking) =>
-  isWaitingForSeat(booking)
+  isAdvanceBooking(booking)
+    ? `Booked for ${holdLabel(booking)}`
+    : isWaitingForSeat(booking)
     ? `Seat frees in ${formatCountdown(secondsRemaining(booking.holdFrom))}`
     : booking.status === "upcoming"
       ? timingText(
@@ -399,7 +420,7 @@ const bookingTimeText = (booking) =>
         )
       : `${formatCountdown(secondsRemaining(booking.sessionEnd))} left in session`;
 const formatMinutes = (minutes) =>
-  minutes < 60 ? `${minutes} min` : `${Number.isInteger(minutes / 60) ? minutes / 60 : (minutes / 60).toFixed(1)} h`;
+  [Math.floor(minutes / 60) ? `${Math.floor(minutes / 60)} h` : "", minutes % 60 ? `${minutes % 60} min` : ""].filter(Boolean).join(" ") || "0 min";
 
 // "Add more time" controls for a checked-in session, shown in its final minutes when nobody is queued.
 const inFinalWindow = (booking) => {
@@ -600,17 +621,22 @@ function updateSeatTimers() {
 async function loadData() {
   const requests = [api("/seats"), api("/notifications")];
   if (state.user.role === "student")
-    requests.push(api("/bookings/my"), api("/auth/preferences"));
+    requests.push(api("/bookings/my"), api("/auth/preferences"), api("/seats/demand"));
   if (isStaff()) requests.push(api("/admin/verification"));
   if (state.user.role === "admin")
     requests.push(
       api("/admin/users"),
-      api("/admin/reports"),
       api("/admin/settings"),
     );
+  const wantsReport = isStaff() && (state.view === "reports" || (state.user.role === "admin" && state.view === "overview"));
+  requests.push(api("/messages"), wantsReport ? api(`/admin/reports?days=${state.reportDays}`) : Promise.resolve(null));
   const results = await Promise.all(requests);
+  state.inbox = results[results.length - 2];
+  if (results[results.length - 1]) state.reports = results[results.length - 1];
   state.seats = results[0].seats || [];
   state.bookingRules = results[0].bookingRules || state.bookingRules;
+  state.serverNow = results[0].serverNow || null;
+  state.demandReady = Boolean(results[0].demandReady);
   state.notifications = results[1].notifications || [];
   let index = 2;
   if (state.user.role === "student") {
@@ -619,12 +645,14 @@ async function loadData() {
       ...state.preferences,
       ...(results[index++].preferences || {}),
     };
+    // Keep the day the student picked (today/tomorrow) when the page refreshes.
+    const demand = results[index++];
+    if (!state.demand || state.demand.day === demand.day) state.demand = demand;
     if (state.pomodoro.secondsRemaining === null) resetPomodoro();
   }
   if (isStaff()) state.verification = results[index++];
   if (state.user.role === "admin") {
     state.users = results[index++].users || [];
-    state.reports = results[index++];
     state.settings = results[index++].settings || {};
   }
 }
@@ -647,6 +675,9 @@ const VIEW_TITLES = {
   users: "Users",
   reports: "Reports",
   settings: "Settings",
+  messages: "Messages",
+  scan: "Seat QR code",
+  qr: "Seat QR codes",
 };
 const NOTICE_ICONS = {
   confirmation: "check",
@@ -694,6 +725,13 @@ const note = (iconName, title, text, tone = "") =>
   `<div class="note ${tone}">${icon(iconName)}<div><strong>${title}</strong>${text}</div></div>`;
 
 function bookingClock(booking) {
+  if (isAdvanceBooking(booking))
+    return {
+      seconds: secondsRemaining(booking.holdFrom),
+      total: Math.max(60, (dateValue(booking.holdFrom) - dateValue(booking.createdAt)) / 1000),
+      label: "until your booking",
+      tone: "session",
+    };
   if (isWaitingForSeat(booking))
     return {
       seconds: secondsRemaining(booking.holdFrom),
@@ -717,7 +755,7 @@ function bookingClock(booking) {
   const seconds = secondsRemaining(booking.sessionEnd);
   return {
     seconds,
-    total: rules().sessionDuration * 60,
+    total: Math.max(seconds, (Number(booking.requestedMinutes) || sessionLimitOf(booking)) * 60 + Number(booking.extendedMinutes || 0) * 60),
     label: "study time left",
     tone: seconds <= rules().sessionWarning * 60 ? "ending" : "session",
   };
@@ -752,13 +790,14 @@ function navGroup(title, items) {
 function shell(content) {
   const unread = state.notifications.filter((item) => !item.isRead).length;
   const account = navGroup("Account", [
+    nav("messages", "Messages", "message", state.inbox?.unread || 0),
     nav("notifications", "Notifications", "bell", unread),
     nav("profile", "My profile", "user"),
   ]);
   const menu =
     state.user.role === "student"
-      ? `${navGroup("Study", [nav("overview", "Overview", "grid"), nav("seats", "Floor plans", "map"), nav("booking", "My booking", "calendar"), nav("pomodoro", "Focus timer", "timer")])}${account}`
-      : `${navGroup("Operations", [nav("overview", "Dashboard", "grid"), nav("desk", "Reception desk", "desk"), nav("seats", "Floor plans", "map"), nav("cameras", "Cameras", "camera", state.verification?.summary?.alerts || 0)])}${state.user.role === "admin" ? navGroup("Administration", [nav("users", "Users", "users"), nav("reports", "Reports", "chart"), nav("settings", "Settings", "sliders")]) : ""}${account}`;
+      ? `${navGroup("Study", [nav("overview", "Overview", "grid"), nav("seats", "Floor plans", "map"), nav("booking", "My booking", "calendar"), nav("scan", "Scan seat QR", "qr"), nav("pomodoro", "Focus timer", "timer")])}${account}`
+      : `${navGroup("Operations", [nav("overview", "Dashboard", "grid"), nav("desk", "Reception desk", "desk"), nav("seats", "Floor plans", "map"), nav("cameras", "Cameras", "camera", state.verification?.summary?.alerts || 0)])}${state.user.role === "admin" ? navGroup("Administration", [nav("users", "Users", "users"), nav("reports", "Reports", "chart"), nav("qr", "Seat QR codes", "qr"), nav("settings", "Settings", "sliders")]) : navGroup("Insights", [nav("reports", "Reports", "chart")])}${account}`;
   const today = new Date().toLocaleDateString([], {
     weekday: "long",
     day: "numeric",
@@ -781,7 +820,8 @@ function floorSeats() {
 function seatButton(seat) {
   const status = displaySeatStatus(seat);
   const timer = timingText(seat);
-  return `<button class="map-seat ${esc(status)} ${seat.type === "computer" ? "computer-station" : ""} ${state.selectedSeat === seat.id ? "selected" : ""}" data-seat="${seat.id}" title="${esc(seat.code)} · ${esc(statusLabel(status))}${timer ? ` · ${esc(timingText(seat, true))}` : ""}" aria-label="${esc(seat.code)}, ${esc(statusLabel(status))}"><span>${esc(seat.code.split("-")[1])}</span><small class="seat-timer" data-seat-timer="${seat.id}" ${timer ? "" : "hidden"}>${esc(timer)}</small></button>`;
+  const heat = seatHeat(seat);
+  return `<button class="map-seat ${esc(status)} ${heat === null ? "" : `heat heat-${heat}`} ${seat.type === "computer" ? "computer-station" : ""} ${state.selectedSeat === seat.id ? "selected" : ""}" data-seat="${seat.id}" title="${esc(seat.code)} · ${esc(statusLabel(status))}${timer ? ` · ${esc(timingText(seat, true))}` : ""}" aria-label="${esc(seat.code)}, ${esc(statusLabel(status))}"><span>${esc(seat.code.split("-")[1])}</span><small class="seat-timer" data-seat-timer="${seat.id}" ${timer ? "" : "hidden"}>${esc(timer)}</small></button>`;
 }
 
 function seatingRows(seats, style) {
@@ -827,7 +867,7 @@ function reservationPolicy() {
   return note(
     "info",
     "Immediate reservation",
-    `<p>Your ${rules().arrivalWindow}-minute arrival window starts now. The ${rules().sessionDuration}-minute study session starts only when reception checks you in. Arriving during the final ${rules().releaseWarning} minutes reduces your study time.</p>`,
+    `<p>Your ${rules().arrivalWindow}-minute arrival window starts now. Your study time (chosen below) starts when you check in: scan the QR code on the seat, or go to reception. Arriving during the final ${rules().releaseWarning} minutes reduces it.</p>`,
   );
 }
 
@@ -843,9 +883,22 @@ function seatInspector() {
     state.user.role === "student" && reservable && (!myBooking || moving) && myBooking?.seatId !== seat.id;
   const canDeskReserve =
     state.deskMode && isStaff() && reservable && state.deskStudent;
+  // Booking ahead (later today or tomorrow) works for any seat in service, even one in use now.
+  const canBookAhead = state.user.role === "student" && !myBooking && status !== "out_of_service";
+  const canDeskAhead = state.deskMode && isStaff() && state.deskStudent && status !== "out_of_service";
+  const finderWhen = finderState().when;
+  const defaultWhen = (allowNow) => (finderWhen === "now" && !allowNow ? firstSlotValue() : finderWhen);
+  const chosenWhen = defaultWhen(canReserve);
+  const later = !moving && chosenWhen && chosenWhen !== "now";
+  const deskWhen = defaultWhen(canDeskReserve);
+  const deskLater = deskWhen && deskWhen !== "now";
+  const seatMax = Number(seat.maxSessionMinutes) || longestSession();
+  const lengthField = `<label class="when-label">How long?${durationPicker(finderState().duration, seatMax)}<small class="duration-hint">${esc(fairShareText(seat))} You get exactly the time you choose.</small></label>`;
   const reserveLabel = moving
     ? `Move to ${esc(seat.code)}`
-    : status === "almostfree"
+    : later
+      ? `Book ${esc(seat.code)} for ${slotLabel(chosenWhen)}`
+      : status === "almostfree"
       ? `Reserve ${esc(seat.code)} next`
       : `Reserve ${esc(seat.code)} now`;
   const kind = seat.type === "computer" ? "Computer station" : "Study cubicle";
@@ -856,7 +909,7 @@ function seatInspector() {
     ["Type", kind],
     ...(seatTiming(seat) ? [["Live timer", timingText(seat, true)]] : []),
   ];
-  return `<aside class="seat-inspector"><div class="inspector-top"><div class="seat-id-badge ${esc(status)} ${seat.type === "computer" ? "computer-station" : ""}">${icon(seat.type === "computer" ? "monitor" : "seat")}${esc(seat.code)}</div><span class="status-pill ${esc(status)}">${esc(statusLabel(status))}</span></div><h2>${kind}</h2><dl>${details.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd ${label === "Live timer" ? `data-live-seat-time="${seat.id}"` : ""}>${esc(value)}</dd></div>`).join("")}</dl>${canReserve ? `${moving ? movePolicy(myBooking) : status === "almostfree" ? reserveNextPolicy(seat) : reservationPolicy()}<form id="reserve-form" class="reserve-form"><button class="primary-button full-width large" type="submit">${icon("check")}${reserveLabel}</button></form>` : ""}${canDeskReserve ? `<div class="desk-student-chip"><span class="user-avatar small">${esc(initials(state.deskStudent.fullName))}</span><span><strong>${esc(state.deskStudent.fullName)}</strong><small>${esc(state.deskStudent.registrationNumber || state.deskStudent.email)}</small></span></div>${status === "almostfree" ? reserveNextPolicy(seat) : ""}<form id="desk-reserve-form" class="reserve-form"><button class="primary-button full-width large" type="submit">${icon("check")}${status === "almostfree" ? `Reserve ${esc(seat.code)} next for student` : `Reserve ${esc(seat.code)} for student`}</button></form>` : ""}${state.user.role === "student" && !canReserve ? `<p class="inspector-note">${myBooking?.seatId === seat.id ? "This is your seat." : myBooking && reservable ? "You already have a reservation. If someone reserves your seat next, you can book another seat in your last " + rules().extensionWindow + " minutes." : status === "booked" && Number(seat.hasNextBooking) ? "Another student has already reserved this seat next." : "Only available or almost-free positions can be reserved. Choose a green or yellow seat."}</p>` : ""}${isStaff() && !state.deskMode && status !== "available" && status !== "out_of_service" ? `<button class="danger-button full-width" data-action="release-seat" data-id="${seat.id}">Release reservation</button>` : ""}${isStaff() && !state.deskMode && status === "available" ? `<button class="secondary-button full-width" data-action="disable-seat" data-id="${seat.id}">Mark out of service</button>` : ""}${isStaff() && !state.deskMode && status === "out_of_service" ? `<button class="primary-button full-width" data-action="enable-seat" data-id="${seat.id}">Return to service</button>` : ""}</aside>`;
+  return `<aside class="seat-inspector"><div class="inspector-top"><div class="seat-id-badge ${esc(status)} ${seat.type === "computer" ? "computer-station" : ""}">${icon(seat.type === "computer" ? "monitor" : "seat")}${esc(seat.code)}</div><span class="status-pill ${esc(status)}">${esc(statusLabel(status))}</span></div><h2>${kind}</h2><dl>${details.map(([label, value]) => `<div><dt>${esc(label)}</dt><dd ${label === "Live timer" ? `data-live-seat-time="${seat.id}"` : ""}>${esc(value)}</dd></div>`).join("")}</dl>${seatInsights(seat)}${canReserve || canBookAhead ? `${moving ? movePolicy(myBooking) : later ? advancePolicy(chosenWhen) : status === "almostfree" ? reserveNextPolicy(seat) : reservationPolicy()}<form id="reserve-form" class="reserve-form">${moving ? "" : `<label class="when-label">When?${whenSelect(chosenWhen, canReserve, status === "almostfree" ? "When it frees" : "Now")}</label>`}${lengthField}<button class="primary-button full-width large" type="submit">${icon("check")}${reserveLabel} · ${formatMinutes(clampDuration(finderState().duration, seatMax))}</button></form>` : ""}${canDeskReserve || canDeskAhead ? `<div class="desk-student-chip"><span class="user-avatar small">${esc(initials(state.deskStudent.fullName))}</span><span><strong>${esc(state.deskStudent.fullName)}</strong><small>${esc(state.deskStudent.registrationNumber || state.deskStudent.email)}</small></span></div>${deskLater ? advancePolicy(deskWhen) : status === "almostfree" ? reserveNextPolicy(seat) : ""}<form id="desk-reserve-form" class="reserve-form"><label class="when-label">When?${whenSelect(deskWhen, canDeskReserve, status === "almostfree" ? "When it frees" : "Now")}</label>${lengthField}<button class="primary-button full-width large" type="submit">${icon("check")}${deskLater ? `Book ${esc(seat.code)} for ${slotLabel(deskWhen)}` : `Reserve ${esc(seat.code)} for student`}</button></form>` : ""}${state.user.role === "student" && !canReserve && !canBookAhead ? `<p class="inspector-note">${myBooking?.seatId === seat.id ? "This is your seat." : myBooking && reservable ? "You already have a reservation. If someone reserves your seat next, you can book another seat in your last " + rules().extensionWindow + " minutes." : status === "booked" && Number(seat.hasNextBooking) ? "Another student has already reserved this seat next." : "Only available or almost-free positions can be reserved. Choose a green or yellow seat."}</p>` : ""}${isStaff() && !state.deskMode && status !== "available" && status !== "out_of_service" ? `<button class="danger-button full-width" data-action="release-seat" data-id="${seat.id}">Release reservation</button>` : ""}${isStaff() && !state.deskMode && status === "available" ? `<button class="secondary-button full-width" data-action="disable-seat" data-id="${seat.id}">Mark out of service</button>` : ""}${isStaff() && !state.deskMode && status === "out_of_service" ? `<button class="primary-button full-width" data-action="enable-seat" data-id="${seat.id}">Return to service</button>` : ""}</aside>`;
 }
 
 function liveSeatTimers(seats) {
@@ -884,9 +937,9 @@ function seatsPage() {
   const description = state.deskMode
     ? `Assign an available position to ${esc(state.deskStudent.fullName)}. The booking starts immediately and still requires desk check-in.`
     : state.user.role === "student"
-      ? "Choose a green position to reserve it. Your arrival window starts as soon as you reserve."
+      ? "Tell the finder what you need, or pick a seat on the map. Book now, later today, or tomorrow."
       : "Select any position to see its live status, release a reservation, or take it out of service.";
-  return `${header(state.deskMode ? "Reception desk booking" : "Interactive floor plan", plan.name, description, deskAction)}<div class="map-toolbar"><div class="floor-switches" role="tablist" aria-label="Library floors">${floorTab(1)}${floorTab(2)}</div>${legend()}</div>${liveSeatTimers(seats)}<section class="floor-map-layout"><div class="floor-map-frame"><div class="floor-map-canvas ${plan.className}"><div class="plan-outline"></div>${plan.objects.map(floorObject).join("")}${plan.zones
+  return `${header(state.deskMode ? "Reception desk booking" : "Interactive floor plan", plan.name, description, deskAction)}${state.user.role === "student" || state.deskMode ? seatFinder() : ""}<div class="map-toolbar"><div class="floor-switches" role="tablist" aria-label="Library floors">${floorTab(1)}${floorTab(2)}</div>${mapColourToggle()}${(state.mapColour || "status") === "status" ? legend() : heatLegend()}</div>${liveSeatTimers(seats)}<section class="floor-map-layout"><div class="floor-map-frame"><div class="floor-map-canvas ${plan.className}"><div class="plan-outline"></div>${plan.objects.map(floorObject).join("")}${plan.zones
     .map((definition) =>
       planZone(
         definition,
@@ -899,8 +952,14 @@ function seatsPage() {
 }
 
 function upcomingMessage(booking) {
+  if (isAdvanceBooking(booking)) {
+    const start = dateValue(booking.holdFrom).getTime();
+    const opens = new Date(start - rules().arrivalWindow * 60000);
+    const closes = new Date(start + (rules().arrivalWindow + rules().releaseWarning) * 60000);
+    return note("calendar", `Booked for ${holdLabel(booking)}`, `<p>Check in by scanning the seat's QR code or at the reception desk between ${formatDate(opens)} and ${formatDate(closes)}. Until then the seat stays open for others.</p>`, "success");
+  }
   if (isWaitingForSeat(booking))
-    return note("clock", "Reserved next — the seat is still in use", `<p>The current session ends at ${formatDate(booking.holdFrom)}. Go to the reception desk then; your ${rules().arrivalWindow}-minute check-in window starts when the seat frees.</p>`, "warning");
+    return note("clock", "Reserved next — the seat is still in use", `<p>The current session ends at ${formatDate(booking.holdFrom)}. Scan the seat's QR code or go to the reception desk then; your ${rules().arrivalWindow}-minute check-in window starts when the seat frees.</p>`, "warning");
   const warningAt = new Date(
     dateValue(booking.holdFrom || booking.createdAt).getTime() + rules().arrivalWindow * 60000,
   );
@@ -910,8 +969,8 @@ function upcomingMessage(booking) {
   const remaining = minutesRemaining(releaseAt);
   return note(
     "desk",
-    "Go to the reception desk to check in",
-    `<p>Your ${rules().sessionDuration}-minute study session has not started yet. ${remaining ? `${remaining} minute${remaining === 1 ? "" : "s"} remain before automatic release.` : "The desk will confirm whether this reservation can still be checked in."}</p><small>Arrival warning at ${formatDate(warningAt)} · release at ${formatDate(releaseAt)}</small>`,
+    "Scan the seat's QR code or go to the reception desk to check in",
+    `<p>Your ${formatMinutes(Number(booking.requestedMinutes) || sessionLimitOf(booking))} study session has not started yet. ${remaining ? `${remaining} minute${remaining === 1 ? "" : "s"} remain before automatic release.` : "The desk will confirm whether this reservation can still be checked in."}</p><small>Arrival warning at ${formatDate(warningAt)} · release at ${formatDate(releaseAt)}</small>`,
     "warning",
   );
 }
@@ -923,21 +982,30 @@ function bookingHero(current) {
     .map(esc)
     .join(" · ");
   const waiting = isWaitingForSeat(current);
-  const facts = waiting
+  const advance = isAdvanceBooking(current);
+  const limit = sessionLimitOf(current);
+  const chosen = Number(current.requestedMinutes) || limit;
+  const limitText = `${formatMinutes(chosen)} after check-in`;
+  const facts = advance
+    ? [
+        ["Booked for", holdLabel(current)],
+        ["Study session", limitText],
+      ]
+    : waiting
     ? [
         ["Seat frees at", formatDate(current.holdFrom)],
-        ["Study session", `${rules().sessionDuration} minutes after check-in`],
+        ["Study session", limitText],
       ]
     : upcoming
     ? [
         ["Reserved at", formatDate(current.createdAt)],
-        ["Study session", `${rules().sessionDuration} minutes after check-in`],
+        ["Study session", limitText],
       ]
     : [
         ["Session started", formatDate(current.sessionStart)],
         ["Session ends", formatDate(current.sessionEnd)],
       ];
-  return `<section class="booking-hero"><div class="booking-hero-clock">${ringMarkup(bookingClock(current))}</div><div class="booking-hero-body"><div class="booking-hero-top"><div><p class="page-eyebrow">${waiting ? "Reserved next · waiting for the seat" : upcoming ? "Reserved · awaiting check-in" : "Checked in · session running"}</p><h2>${esc(current.seatCode)}</h2><p class="booking-meta">${meta}</p></div><span class="status-pill ${upcoming ? "booked" : "occupied"}">${statusLabel(current.status)}</span></div><dl class="booking-facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>${upcoming ? upcomingMessage(current) : note("check", "Checked in by library staff", "<p>When you leave, ask reception to check you out. Your seat returns to the map automatically when the session ends.</p>", "success")}${extendPanel(current, Boolean(nextSeatBooking()))}<div class="booking-actions">${upcoming ? `<button class="secondary-button" data-action="cancel" data-id="${current.id}">Cancel reservation</button>` : `<button class="primary-button" data-view="pomodoro">${icon("timer")}Open focus timer</button>`}<button class="secondary-button" data-action="open-floor" data-id="${current.floor}">${icon("map")}View on map</button></div></div></section>`;
+  return `<section class="booking-hero"><div class="booking-hero-clock">${ringMarkup(bookingClock(current))}</div><div class="booking-hero-body"><div class="booking-hero-top"><div><p class="page-eyebrow">${advance ? "Booked ahead" : waiting ? "Reserved next · waiting for the seat" : upcoming ? "Reserved · awaiting check-in" : `Checked in · ${formatMinutes(limit)} session`}</p><h2>${esc(current.seatCode)}</h2><p class="booking-meta">${meta}</p></div><span class="status-pill ${upcoming ? "booked" : "occupied"}">${statusLabel(current.status)}</span></div><dl class="booking-facts">${facts.map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl>${upcoming ? upcomingMessage(current) : note("check", "Checked in by library staff", "<p>When you leave, ask reception to check you out. Your seat returns to the map automatically when the session ends.</p>", "success")}${extendPanel(current, Boolean(nextSeatBooking()))}<div class="booking-actions">${upcoming ? `<button class="secondary-button" data-action="cancel" data-id="${current.id}">Cancel reservation</button>` : `<button class="primary-button" data-view="pomodoro">${icon("timer")}Open focus timer</button>`}<button class="secondary-button" data-action="open-floor" data-id="${current.floor}">${icon("map")}View on map</button></div></div></section>`;
 }
 
 function nextSeatCard(booking) {
@@ -968,7 +1036,7 @@ function studentOverview() {
   const hero = current
     ? bookingHero(current)
     : `<section class="panel">${emptyState("seat", "No active reservation", "Choose an available cubicle or computer station from either floor. Reservations start immediately and are confirmed at the reception desk.", `<button class="primary-button" data-view="seats">${icon("map")}Browse floor plans</button>`)}</section>`;
-  return `${header("Student workspace", `${greeting()}, ${esc(state.user.fullName.split(" ")[0])}`, "Your library booking and live seat availability at a glance.", `<button class="primary-button" data-view="seats">${icon("map")}Find a seat</button>`)}${stats(
+  return `${header("Student workspace", `${greeting()}, ${esc(state.user.fullName.split(" ")[0])}`, "Your library booking and live seat availability at a glance.", `<button class="secondary-button" data-view="scan">${icon("qr")}Scan seat QR</button><button class="primary-button" data-view="seats">${icon("map")}Find a seat</button>`)}${stats(
     [
       ["Available now", available, "Across both floors", "green", "seat"],
       [
@@ -987,7 +1055,7 @@ function studentOverview() {
         "clock",
       ],
     ],
-  )}${hero}${nextSeatBooking() ? nextSeatCard(nextSeatBooking()) : ""}<div class="section-title"><h2>Seat availability</h2><p>Open a floor to see its live map.</p></div>${floorCards()}`;
+  )}${pendingFeedbackBooking() ? feedbackCard(pendingFeedbackBooking()) : ""}${hero}${nextSeatBooking() ? nextSeatCard(nextSeatBooking()) : ""}${suggestionsCard()}${busyTimesPanel()}<div class="section-title"><h2>Seat availability</h2><p>Open a floor to see its live map.</p></div>${floorCards()}`;
 }
 
 function bookingPage() {
@@ -996,10 +1064,10 @@ function bookingPage() {
       const timing = ["upcoming", "active"].includes(item.status)
         ? bookingTimeText(item)
         : formatDate(item.sessionStart);
-      return `<div><span class="cell-seat"><span class="seat-chip ${item.status === "active" ? "occupied" : item.status === "upcoming" ? "booked" : "muted"}">${icon("seat")}</span><span><strong>${esc(item.seatCode)}</strong><small>${floorLabel(item.floor)}</small></span></span><span ${["upcoming", "active"].includes(item.status) ? `data-booking-time="${item.id}"` : ""}>${esc(timing)}</span><span><span class="status-pill ${esc(item.status)}">${statusLabel(item.status)}</span></span><span>${item.status === "upcoming" ? `<button class="text-button danger" data-action="cancel" data-id="${item.id}">Cancel</button>` : item.status === "active" ? '<span class="muted-text">Checked in at desk</span>' : '<span class="muted-text">—</span>'}</span></div>`;
+      return `<div><span class="cell-seat"><span class="seat-chip ${item.status === "active" ? "occupied" : item.status === "upcoming" ? "booked" : "muted"}">${icon("seat")}</span><span><strong>${esc(item.seatCode)}</strong><small>${floorLabel(item.floor)}</small></span></span><span ${["upcoming", "active"].includes(item.status) ? `data-booking-time="${item.id}"` : ""}>${esc(timing)}</span><span><span class="status-pill ${esc(item.status)}">${statusLabel(item.status)}</span></span><span>${item.status === "upcoming" ? `<button class="text-button danger" data-action="cancel" data-id="${item.id}">Cancel</button>` : item.status === "active" ? '<span class="muted-text">Checked in at desk</span>' : item.status === "completed" && !item.hasFeedback ? `<button class="text-button" data-action="feedback-open" data-id="${item.id}">Rate this seat</button>` : item.status === "completed" ? '<span class="muted-text">Rated — thank you</span>' : '<span class="muted-text">—</span>'}</span></div>`;
     })
     .join("");
-  return `${header("My bookings", "Booking history", "Every reservation you have made. Reception staff complete check-in and check-out.", `<button class="primary-button" data-view="seats">${icon("map")}Find a seat</button>`)}<section class="panel table-panel">${rows ? `<div class="wide-table"><div class="table-head"><span>Seat</span><span>Time</span><span>Status</span><span>Action</span></div>${rows}</div>` : emptyState("calendar", "No bookings yet", "Reserve a seat from the floor plans and it will appear here.", `<button class="primary-button" data-view="seats">${icon("map")}Browse floor plans</button>`)}</section>`;
+  return `${header("My bookings", "Booking history", "Every reservation you have made. Reception staff complete check-in and check-out.", `<button class="secondary-button" data-view="scan">${icon("qr")}Scan seat QR</button><button class="primary-button" data-view="seats">${icon("map")}Find a seat</button>`)}${state.feedbackFor && state.bookings.some((item) => item.id === state.feedbackFor) ? feedbackCard(state.bookings.find((item) => item.id === state.feedbackFor)) : ""}<section class="panel table-panel">${rows ? `<div class="wide-table"><div class="table-head"><span>Seat</span><span>Time</span><span>Status</span><span>Action</span></div>${rows}</div>` : emptyState("calendar", "No bookings yet", "Reserve a seat from the floor plans and it will appear here.", `<button class="primary-button" data-view="seats">${icon("map")}Browse floor plans</button>`)}</section>`;
 }
 
 function notificationsPage() {
@@ -1023,7 +1091,7 @@ function deskPage() {
     : `<div class="desk-booking-state ${booking.status === "upcoming" ? "booked" : "occupied"}"><span class="seat-chip ${booking.status === "upcoming" ? "booked" : "occupied"}">${icon("seat")}</span><div><strong>${esc(booking.seatCode)}</strong><span>${statusLabel(booking.status)} · ${floorLabel(booking.floor)}</span><small>${esc(bookingTiming)}</small><small class="live" data-live-seat-time="${booking.seatId}"></small></div></div><div class="desk-actions">${booking.status === "upcoming" ? `<button class="primary-button large" data-action="desk-checkin" data-id="${booking.id}">${icon("check")}Check in at desk</button><button class="secondary-button large" data-action="release-seat" data-id="${booking.seatId}">Cancel reservation</button>` : `<button class="primary-button large" data-action="desk-checkout" data-id="${booking.id}">${icon("logout")}Check out at desk</button>`}</div>${extendPanel(booking, Boolean(state.deskNextBooking))}${state.deskNextBooking ? `<div class="desk-next-seat"><span class="seat-chip booked">${icon("seat")}</span><div><strong>Next seat: ${esc(state.deskNextBooking.seatCode)}</strong><small>Held from ${formatDate(state.deskNextBooking.holdFrom)} · checking in ends the current session</small></div><button class="primary-button" data-action="desk-checkin" data-id="${state.deskNextBooking.id}">${icon("check")}Check in to ${esc(state.deskNextBooking.seatCode)}</button></div>` : ""}`;
   const selectedMarkup = !selected
     ? `<div class="panel desk-empty">${emptyState("desk", "Find a student to begin", "Search by registration number, full name, or MUBAS email. This supports students who do not have a phone.")}</div>`
-    : `<article class="panel desk-card"><div class="desk-card-heading"><span class="user-avatar large">${esc(initials(selected.fullName))}</span><div><p class="page-eyebrow">Student selected</p><h2>${esc(selected.fullName)}</h2><p>${esc(selected.registrationNumber || "No registration number")} · ${esc(selected.email)}</p></div><button class="text-button" data-action="clear-desk-student">Change</button></div>${bookingState}</article>`;
+    : `<article class="panel desk-card"><div class="desk-card-heading"><span class="user-avatar large">${esc(initials(selected.fullName))}</span><div><p class="page-eyebrow">Student selected</p><h2>${esc(selected.fullName)}</h2><p>${esc(selected.registrationNumber || "No registration number")} · ${esc(selected.email)}</p></div><div class="desk-card-tools"><button class="secondary-button small" data-action="message-user" data-id="${selected.id}" data-name="${esc(selected.fullName)}" data-detail="${esc(selected.registrationNumber || selected.email)}">${icon("message")}Message</button><button class="text-button" data-action="clear-desk-student">Change</button></div></div>${bookingState}</article>`;
   return `${header("Reception desk", "Assist a student", "Book a seat for a student without a device, then complete their arrival and departure at the desk.")}${stats(
     [
       [
@@ -1048,9 +1116,9 @@ function deskPage() {
         "users",
       ],
       [
-        "Session rule",
-        `${rules().sessionDuration} min`,
-        `${rules().arrivalWindow} + ${rules().releaseWarning} minute arrival hold`,
+        "Arrival hold",
+        `${rules().arrivalWindow} + ${rules().releaseWarning} min`,
+        "Arrival window, then final warning",
         "blue",
         "clock",
       ],
@@ -1065,7 +1133,7 @@ const CAMERA_CHECKS = {
   reserved_waiting: { title: "Reserved, waiting for arrival", tone: "confirmed" },
   out_of_service_empty: { title: "Out of service and empty", tone: "confirmed" },
   checked_in_away: { title: "Student briefly away", tone: "away" },
-  checked_in_absent: { title: "Checked in, but nobody at the seat", tone: "alert", action: "The student may have left without checking out. Check the seat, then check them out if they have gone." },
+  checked_in_absent: { title: "Checked in, but nobody at the seat", tone: "alert", action: "The away time is up, so the session ends automatically within a minute and the seat is freed. You can restore it from the dashboard if the student is still there." },
   unbooked_occupied: { title: "Someone is sitting without a booking", tone: "alert", action: "Nobody has booked or checked in to this seat. Please go and check who it is." },
   reserved_occupied: { title: "Someone is at a reserved seat that isn’t checked in", tone: "alert", action: "The student may have sat down before checking in, or it may be someone else. Please check at the seat." },
   out_of_service_occupied: { title: "Someone is using an out-of-service seat", tone: "alert", action: "This seat is marked out of service. Please check it." },
@@ -1080,7 +1148,7 @@ const formatDuration = (seconds) => {
 function verificationAlertCard(seat, absenceMinutes) {
   const info = CAMERA_CHECKS[seat.check];
   const who = seat.studentName ? `<span class="verify-who">${icon("user")}${esc(seat.studentName)}${seat.registrationNumber ? ` · ${esc(seat.registrationNumber)}` : ""}</span>` : "";
-  const duration = seat.check === "checked_in_absent" ? `Empty for ${formatDuration(seat.seconds)} (limit ${absenceMinutes} min)` : `Seen for ${formatDuration(seat.seconds)}`;
+  const duration = seat.check === "checked_in_absent" ? `Empty for ${formatDuration(seat.seconds)} (allowed ${seat.allowanceMinutes || absenceMinutes} min)` : `Seen for ${formatDuration(seat.seconds)}`;
   return `<article class="verify-alert"><span class="seat-chip alert">${esc(seat.seatCode.split("-")[1])}</span><div class="verify-alert-body"><strong>${esc(seat.seatCode)} · ${info.title}</strong><p>${info.action}</p><div class="verify-meta">${who}<span>${icon("clock")}${duration}</span><span>${icon("camera")}${esc(seat.cameraName)}</span></div></div><button class="secondary-button small" data-action="open-seat" data-id="${seat.seatId}">${icon("map")}Show on map</button></article>`;
 }
 
@@ -1091,15 +1159,15 @@ function camerasPage() {
   const others = seats.filter((seat) => seat.result !== "alert");
   const notCovered = Math.max(0, state.seats.length - summary.covered);
   const alertSection = !seats.length
-    ? `<section class="panel">${emptyState("camera", "No cameras reporting yet", "Start a phone camera station and mark the seats it can see. Each seat is then checked against its booking.", `<button class="primary-button" data-view="station">${icon("camera")}Use this phone as a camera</button>`)}</section>`
+    ? `<section class="panel">${emptyState("camera", "No cameras reporting yet", "Start the camera station on a computer with cameras connected, and mark the seats each camera can see. Each seat is then checked against its booking.", `<button class="primary-button" data-view="station">${icon("camera")}Open camera station</button>`)}</section>`
     : `<section class="panel verify-panel"><div class="panel-head"><div><h2>${alerts.length ? `${alerts.length} ${alerts.length === 1 ? "seat needs" : "seats need"} checking` : "Everything matches"}</h2><p>Seats where the camera and the bookings disagree.</p></div></div>${alerts.length ? `<div class="verify-alerts">${alerts.map((seat) => verificationAlertCard(seat, absenceMinutes)).join("")}</div>` : `<div class="empty-inline">${icon("check")}<p>Every seat the cameras can see matches its booking.</p></div>`}</section>`;
   const confirmedList = others.length
     ? `<section class="panel table-panel"><div class="panel-head"><div><h2>All covered seats</h2><p>Updated every few seconds while a camera is running.</p></div></div><div class="wide-table"><div class="table-head"><span>Seat</span><span>Camera check</span><span>Booked student</span><span>Camera</span></div>${others.map((seat) => `<div><span><strong>${esc(seat.seatCode)}</strong><small>${floorLabel(seat.floor)}</small></span><span><span class="verify-pill ${CAMERA_CHECKS[seat.check].tone}">${CAMERA_CHECKS[seat.check].title}${seat.check === "checked_in_away" ? ` · ${formatDuration(seat.seconds)}` : ""}</span></span><span>${seat.studentName ? esc(seat.studentName) : '<span class="muted-text">—</span>'}</span><span>${esc(seat.cameraName)}<small>${seat.result === "offline" ? `Last report ${formatDate(seat.lastSeen)}` : ""}</small></span></div>`).join("")}</div></section>`
     : "";
-  return `${header("Camera checks", "Seat verification", `Cameras confirm that checked-in students are at their seats and that free seats are really free. They never change bookings or seat status — anything that doesn’t match is listed here for you to check.`, `<button class="primary-button" data-view="station">${icon("camera")}${station.stream ? "Camera running · open" : "Use this phone as a camera"}</button><button class="secondary-button" data-view="seats">${icon("map")}Open floor plans</button>`)}${stats([
+  return `${header("Camera checks", "Seat verification", `Cameras confirm that checked-in students are at their seats and that free seats are really free. They never change bookings or seat status — anything that doesn’t match is listed here for you to check.`, `<button class="primary-button" data-view="station">${icon("camera")}${stationRunning() ? "Cameras running · open" : "Open camera station"}</button><button class="secondary-button" data-view="seats">${icon("map")}Open floor plans</button>`)}${stats([
     ["Confirmed", summary.confirmed, "Camera matches the booking", "green", "check"],
     ["Need checking", summary.alerts, "Camera and booking disagree", "red", "alert"],
-    ["Briefly away", summary.away, `Flagged after ${absenceMinutes} min`, "gold", "clock"],
+    ["Briefly away", summary.away, `Allowed ${verification.awayRule ? `${verification.awayRule.quiet}/${verification.awayRule.some}/${verification.awayRule.busy}` : absenceMinutes} min (0 / 1-2 / 3+ waiting)`, "gold", "clock"],
     ["Not covered", notCovered + summary.offline, `${summary.offline} offline · ${notCovered} without a camera`, "blue", "camera"],
   ])}${alertSection}${confirmedList}`;
 }
@@ -1147,8 +1215,13 @@ function attentionPanel() {
     .sort((a, b) => a.timing.seconds - b.timing.seconds)
     .slice(0, 7);
   const cameraAlerts = (state.verification?.seats || []).filter((seat) => seat.result === "alert");
-  const cameraItems = cameraAlerts.map((seat) => `<li><button class="attention-item" data-view="cameras"><span class="seat-chip alert">${esc(seat.seatCode.split("-")[1])}</span><span><strong>${esc(seat.seatCode)} · Camera check</strong><small>${esc(CAMERA_CHECKS[seat.check].title)}</small></span>${icon("chevron")}</button></li>`).join("");
-  return `<section class="panel attention-panel"><div class="panel-head"><div><h2>Needs attention</h2><p>Camera checks, arrivals due, and sessions ending soon.</p></div><button class="text-button" data-view="desk">Open desk</button></div>${items.length || cameraAlerts.length ? `<ul class="attention-list">${cameraItems}${items.map(({ seat, status, timing }) => `<li><button class="attention-item" data-action="open-seat" data-id="${seat.id}"><span class="seat-chip ${esc(status)}">${esc(seat.code.split("-")[1])}</span><span><strong>${esc(seat.code)} · ${esc(timing.type === "release" ? "Final warning" : statusLabel(status))}</strong><small data-live-seat-time="${seat.id}">${esc(timingText(seat, true))}</small></span>${icon("chevron")}</button></li>`).join("")}</ul>` : `<div class="empty-inline">${icon("check")}<p>Nothing needs action right now.</p></div>`}</section>`;
+  // Items with a student open the reception desk with that student selected; others open the relevant page.
+  const studentSeat = (seatId) => state.seats.find((item) => Number(item.id) === Number(seatId) && item.bookingStudentId);
+  const deskTarget = (seatId) => (studentSeat(seatId) ? `data-action="desk-student" data-id="${seatId}"` : "");
+  const firstStudent = items.find(({ seat }) => studentSeat(seat.id));
+  const restoreItems = (state.verification?.autoCheckouts || []).filter((item) => item.secondsToRestore > 0).map((item) => `<li class="attention-restore"><span class="seat-chip release">${esc(item.seatCode.split("-")[1])}</span><span><strong>${esc(item.seatCode)} · Ended: away from seat · ${esc(item.studentName)}</strong><small>Restore within ${Math.ceil(item.secondsToRestore / 60)} min if this was a mistake</small></span><button class="secondary-button small" data-action="restore-session" data-id="${item.bookingId}">Restore</button></li>`).join("");
+  const cameraItems = cameraAlerts.map((seat) => `<li><button class="attention-item" ${deskTarget(seat.seatId) || 'data-view="cameras"'}><span class="seat-chip alert">${esc(seat.seatCode.split("-")[1])}</span><span><strong>${esc(seat.seatCode)} · Camera check${seat.studentName ? ` · ${esc(seat.studentName)}` : ""}</strong><small>${esc(CAMERA_CHECKS[seat.check].title)}</small></span>${icon("chevron")}</button></li>`).join("");
+  return `<section class="panel attention-panel"><div class="panel-head"><div><h2>Needs attention</h2><p>Camera checks, arrivals due, and sessions ending soon.</p></div><button class="text-button" ${firstStudent ? `data-action="desk-student" data-id="${firstStudent.seat.id}"` : 'data-view="desk"'}>Open desk</button></div>${items.length || cameraAlerts.length || restoreItems ? `<ul class="attention-list">${restoreItems}${cameraItems}${items.map(({ seat, status, timing }) => `<li><button class="attention-item" ${deskTarget(seat.id) || `data-action="open-seat" data-id="${seat.id}"`}><span class="seat-chip ${esc(status)}">${esc(seat.code.split("-")[1])}</span><span><strong>${esc(seat.code)} · ${esc(timing.type === "release" ? "Final warning" : statusLabel(status))}${seat.bookingStudentName ? ` · ${esc(seat.bookingStudentName)}` : ""}</strong><small data-live-seat-time="${seat.id}">${esc(timingText(seat, true))}</small></span>${icon("chevron")}</button></li>`).join("")}</ul>` : `<div class="empty-inline">${icon("check")}<p>Nothing needs action right now.</p></div>`}</section>`;
 }
 
 function staffOverview() {
@@ -1206,17 +1279,33 @@ function adminOverview() {
   )}<div class="overview-grid">${occupancyPanel()}${attentionPanel()}</div>`;
 }
 
-function usersPage() {
-  return `${header("User management", "Library accounts", "Create librarian and administrator accounts. Students register themselves from the sign-in page.")}<section class="users-layout"><section class="panel"><div class="panel-head"><div><h2>New staff account</h2><p>The new user can change their password after signing in.</p></div></div><form id="user-form" class="settings-form"><label>Full name<input name="fullName" required /></label><label>Email<input name="email" type="email" required /></label><label>Password<input name="password" type="password" minlength="8" required /></label><label>Role<select name="role"><option value="Staff">Librarian</option><option value="Admin">Super Admin</option></select></label><button class="primary-button" type="submit">${icon("check")}Create account</button></form></section><section class="panel table-panel"><div class="panel-head"><div><h2>All accounts</h2><p>${state.users.length} registered ${state.users.length === 1 ? "user" : "users"}</p></div></div><div class="wide-table"><div class="table-head"><span>User</span><span>Email</span><span>Role</span><span>Status</span></div>${state.users.map((user) => `<div><span class="cell-seat"><span class="user-avatar small">${esc(initials(user.fullName))}</span><strong>${esc(user.fullName)}</strong></span><span>${esc(user.email)}</span><span>${esc(user.role)}</span><span><span class="status-pill ${user.isActive ? "available" : "out_of_service"}">${user.isActive ? "Active" : "Inactive"}</span></span></div>`).join("")}</div></section></section>`;
+const USER_ROLES = { Student: "Student", Staff: "Librarian", Admin: "Super Admin" };
+function userMatches(user) {
+  const text = `${user.fullName} ${user.email} ${user.studentId || ""}`.toLowerCase();
+  const status = user.isActive ? "active" : "inactive";
+  return (!state.userSearch || text.includes(state.userSearch.toLowerCase())) && (!state.userRole || user.role === state.userRole || status === state.userRole);
 }
-function reportsPage() {
-  const hours = state.reports?.hours || [];
-  const max = Math.max(1, ...hours.map((item) => Number(item.total)));
-  return `${header("Usage reports", "Library demand", "Booking totals calculated from the database.")}<section class="panel report-chart"><div class="panel-head"><div><h2>Bookings by hour</h2><p>Session start times across all recorded bookings.</p></div></div>${hours.length ? `<div class="report-bars">${hours.map((item) => `<div><span>${item.total}</span><i style="height:${Math.max(4, (Number(item.total) / max) * 100)}%"></i><strong>${String(item.hour).padStart(2, "0")}:00</strong></div>`).join("")}</div>` : emptyState("chart", "No booking data yet", "Hourly demand appears once students start checking in.")}</section>`;
+function userRow(user) {
+  const self = Number(user.id) === Number(state.user.id);
+  const editing = Number(state.userEdit) === Number(user.id);
+  const resetting = Number(state.userPassword) === Number(user.id);
+  const roleOptions = Object.entries(USER_ROLES).map(([value, label]) => `<option value="${value}" ${user.role === value ? "selected" : ""}>${label}</option>`).join("");
+  const editor = editing
+    ? `<form class="user-editor settings-form" data-user-form="edit" data-id="${user.id}"><label>Full name<input name="fullName" value="${esc(user.fullName)}" required /></label><label>Email<input name="email" type="email" value="${esc(user.email)}" required /></label><label>Registration number <small>(students)</small><input name="studentId" value="${esc(user.studentId || "")}" /></label><label>Role<select name="role" ${self ? "disabled" : ""}>${roleOptions}</select></label><div class="user-editor-actions"><button class="primary-button" type="submit">${icon("check")}Save changes</button><button class="text-button" type="button" data-action="user-close">Cancel</button></div></form>`
+    : resetting
+      ? `<form class="user-editor settings-form" data-user-form="password" data-id="${user.id}"><label>New password for ${esc(user.fullName)} <small>At least 8 characters. Tell them in person; they can change it from their profile.</small><input name="password" type="password" minlength="8" autocomplete="new-password" required /></label><div class="user-editor-actions"><button class="primary-button" type="submit">${icon("check")}Set password</button><button class="text-button" type="button" data-action="user-close">Cancel</button></div></form>`
+      : "";
+  const actions = `<span class="user-actions" data-id="${user.id}"><button class="text-button" data-action="user-edit">Edit</button><button class="text-button" data-action="user-password">Reset password</button>${self ? "" : `<button class="text-button" data-action="${user.isActive ? "user-deactivate" : "user-reactivate"}">${user.isActive ? "Deactivate" : "Reactivate"}</button><button class="text-button danger" data-action="user-delete">Delete</button>`}</span>`;
+  return `<div class="user-row" data-user-row="${user.id}" ${userMatches(user) ? "" : "hidden"}><span class="cell-seat"><span class="user-avatar small">${esc(initials(user.fullName))}</span><span><strong>${esc(user.fullName)}${self ? " <small>(you)</small>" : ""}</strong><small>${esc(user.email)}${user.studentId ? ` · ${esc(user.studentId)}` : ""}</small></span></span><span>${esc(USER_ROLES[user.role] || user.role)}</span><span><span class="status-pill ${user.isActive ? "available" : "out_of_service"}">${user.isActive ? "Active" : "Inactive"}</span></span>${actions}${editor}</div>`;
+}
+function usersPage() {
+  const shown = state.users.filter(userMatches).length;
+  const filters = [["", "Everyone"], ["Student", "Students"], ["Staff", "Librarians"], ["Admin", "Super Admins"], ["inactive", "Deactivated"]].map(([value, label]) => `<option value="${value}" ${(state.userRole || "") === value ? "selected" : ""}>${label}</option>`).join("");
+  return `${header("User management", "Library accounts", "Create staff accounts, correct details, reset passwords, and deactivate or delete accounts. Students register themselves from the sign-in page.")}<section class="users-layout"><section class="panel"><div class="panel-head"><div><h2>New staff account</h2><p>The new user can change their password after signing in.</p></div></div><form id="user-form" class="settings-form"><label>Full name<input name="fullName" required /></label><label>Email<input name="email" type="email" required /></label><label>Password<input name="password" type="password" minlength="8" required /></label><label>Role<select name="role"><option value="Staff">Librarian</option><option value="Admin">Super Admin</option></select></label><button class="primary-button" type="submit">${icon("check")}Create account</button></form></section><section class="panel table-panel"><div class="panel-head"><div><h2>All accounts</h2><p id="user-count">${shown} of ${state.users.length} ${state.users.length === 1 ? "user" : "users"}</p></div></div><div class="user-filters"><input id="user-search" type="search" placeholder="Search name, email or registration number" value="${esc(state.userSearch || "")}" /><select id="user-role-filter">${filters}</select></div><div class="wide-table users-table"><div class="table-head"><span>User</span><span>Role</span><span>Status</span><span>Actions</span></div>${state.users.map(userRow).join("")}</div></section></section>`;
 }
 function settingsPage() {
   const settings = state.settings || {};
-  return `${header("System settings", "Booking rules", "These live settings apply to every new reservation.")}<section class="panel"><form id="settings-form" class="settings-form"><fieldset><legend>Session timing</legend><label><span>Session duration <small>(minutes)</small></span><input name="session_duration_minutes" type="number" min="30" value="${esc(settings.session_duration_minutes)}" required /></label><label><span>Arrival window <small>(minutes)</small></span><input name="arrival_window_minutes" type="number" min="1" value="${esc(settings.arrival_window_minutes || 15)}" required /></label><label><span>Final release warning <small>(minutes)</small></span><input name="release_warning_minutes" type="number" min="1" value="${esc(settings.release_warning_minutes || 10)}" required /></label></fieldset><fieldset><legend>Almost free and extra time</legend><label><span>Reserve-next window <small>(last minutes of a session)</small></span><input name="session_warning_minutes" type="number" min="1" value="${esc(settings.session_warning_minutes || 15)}" required /></label><label><span>Add-time window <small>(last minutes of a session)</small></span><input name="extension_window_minutes" type="number" min="1" value="${esc(settings.extension_window_minutes || 10)}" required /></label><label><span>Maximum extra time <small>(minutes per booking)</small></span><input name="max_extension_minutes" type="number" min="0" value="${esc(settings.max_extension_minutes || 120)}" required /></label></fieldset><fieldset><legend>Camera checks</legend><label><span>Flag an empty checked-in seat after <small>(minutes)</small></span><input name="camera_absence_minutes" type="number" min="1" value="${esc(settings.camera_absence_minutes || 10)}" required /></label></fieldset><fieldset><legend>Library hours</legend><label>Opens<input name="library_open" type="time" value="${esc(settings.library_open)}" required /></label><label>Closes<input name="library_close" type="time" value="${esc(settings.library_close)}" required /></label></fieldset><button class="primary-button" type="submit">${icon("check")}Save settings</button></form></section>`;
+  return `${header("System settings", "Booking rules", "These live settings apply to every new reservation.")}<section class="panel"><form id="settings-form" class="settings-form"><fieldset><legend>Session timing</legend><label><span>Arrival window <small>(minutes)</small></span><input name="arrival_window_minutes" type="number" min="1" value="${esc(settings.arrival_window_minutes || 15)}" required /></label><label><span>Final release warning <small>(minutes)</small></span><input name="release_warning_minutes" type="number" min="1" value="${esc(settings.release_warning_minutes || 5)}" required /></label><label><span>Shortest session <small>(minutes, for the most wanted seats)</small></span><input name="session_min_minutes" type="number" min="30" step="15" value="${esc(settings.session_min_minutes || 60)}" required /></label><label><span>Longest session <small>(minutes, for the least wanted seats)</small></span><input name="session_max_minutes" type="number" min="60" step="15" value="${esc(settings.session_max_minutes || 240)}" required /></label></fieldset><fieldset><legend>Almost free and extra time</legend><label><span>Reserve-next window <small>(last minutes of a session)</small></span><input name="session_warning_minutes" type="number" min="1" value="${esc(settings.session_warning_minutes || 15)}" required /></label><label><span>Add-time window <small>(last minutes of a session)</small></span><input name="extension_window_minutes" type="number" min="1" value="${esc(settings.extension_window_minutes || 10)}" required /></label></fieldset><fieldset><legend>Away from seat (camera sees nobody)</legend><p class="fieldset-help">The student is warned at half the time; when it runs out the session ends and the seat is freed. Reception can restore it for 30 minutes.</p><label><span>Nobody else wants the seat <small>(minutes)</small></span><input name="away_minutes_quiet" type="number" min="1" value="${esc(settings.away_minutes_quiet || 20)}" required /></label><label><span>1–2 people want it <small>(minutes)</small></span><input name="away_minutes_some" type="number" min="1" value="${esc(settings.away_minutes_some || 15)}" required /></label><label><span>3 or more want it <small>(minutes)</small></span><input name="away_minutes_busy" type="number" min="1" value="${esc(settings.away_minutes_busy || 10)}" required /></label></fieldset><fieldset><legend>QR check-in at the seat</legend><p class="fieldset-help">For seats without a camera, the student's phone must be on one of these networks. Use address beginnings (10.20.) or ranges (192.168.1.0/24), separated by commas. Leave empty to allow any network.</p><label class="wide-field"><span>Library Wi-Fi networks</span><input name="library_networks" value="${esc(settings.library_networks || "")}" placeholder="e.g. 10.20., 192.168.1.0/24" /></label></fieldset><fieldset><legend>Library hours</legend><label>Opens<input name="library_open" type="time" value="${esc(settings.library_open)}" required /></label><label>Closes<input name="library_close" type="time" value="${esc(settings.library_close)}" required /></label></fieldset><button class="primary-button" type="submit">${icon("check")}Save settings</button></form></section>`;
 }
 
 function profilePage() {
@@ -1235,12 +1324,12 @@ function pomodoroPage() {
     state.pomodoro.secondsRemaining ??
     Number(state.preferences.focusMinutes) * 60;
   const status = !enabled
-    ? `<p>Pomodoro is currently off. Enable it from your profile to use the timer.</p><button class="secondary-button" data-view="profile">${icon("user")}Open profile</button>`
+    ? `<p>Pomodoro is currently off. Enable it from your profile to use the timer.</p><button class="secondary-button" data-view="profile">${icon("user")}Open profile</button>${booking?.status === "active" ? focusSeatInfo(booking) : ""}`
     : !booking
       ? `<p>Reserve a seat and have reception check you in before starting a focus session.</p><button class="secondary-button" data-view="seats">${icon("map")}Open floor plans</button>`
       : booking.status !== "active"
         ? "<p>Your reservation is waiting for reception check-in. The timer becomes available once staff confirm your arrival.</p>"
-        : `<p>You are checked in at <strong>${esc(booking.seatCode)}</strong>. Keep the timer running while you study.</p>`;
+        : `<p>You are checked in at <strong>${esc(booking.seatCode)}</strong>. Keep the timer running while you study.</p>${focusSeatInfo(booking)}`;
   return `${header("Focus timer", "Pomodoro study session", "Use focused study intervals while you are checked in. The timer is optional and gives in-app alerts at each transition.")}<section class="pomodoro-layout"><article class="panel pomodoro-card"><p class="pomodoro-phase" id="pomodoro-phase">${state.pomodoro.phase === "focus" ? "Focus session" : "Break time"}</p><strong id="pomodoro-time" class="pomodoro-time">${formatTimer(seconds)}</strong><p>${state.pomodoro.phase === "focus" ? `${state.preferences.focusMinutes}-minute focus interval` : `${state.preferences.breakMinutes}-minute break interval`}</p><div class="pomodoro-actions"><button class="primary-button gold large" data-action="pomodoro-toggle" ${canStart ? "" : "disabled"}>${state.pomodoro.running ? "Pause timer" : "Start timer"}</button><button class="secondary-button large" data-action="pomodoro-reset">Reset</button><button class="text-button" data-action="pomodoro-skip">Skip interval</button></div></article><aside class="panel focus-status"><div class="empty-icon">${icon("timer")}</div><h2>Study status</h2>${status}</aside></section>`;
 }
 
@@ -1254,6 +1343,8 @@ function render() {
         seats: seatsPage,
         booking: bookingPage,
         pomodoro: pomodoroPage,
+        messages: messagesPage,
+        scan: scanPage,
         notifications: notificationsPage,
         profile: profilePage,
       }[state.view] || studentOverview
@@ -1265,6 +1356,8 @@ function render() {
         seats: seatsPage,
         cameras: camerasPage,
         station: stationPage,
+        reports: reportsPage,
+        messages: messagesPage,
         notifications: notificationsPage,
         profile: profilePage,
       }[state.view] || staffOverview
@@ -1278,6 +1371,8 @@ function render() {
         station: stationPage,
         users: usersPage,
         reports: reportsPage,
+        qr: qrPage,
+        messages: messagesPage,
         settings: settingsPage,
         notifications: notificationsPage,
         profile: profilePage,
@@ -1289,11 +1384,18 @@ function render() {
   if (state.view === "desk" && !state.deskStudent && window.innerWidth > 820)
     document.querySelector("#desk-search-form input")?.focus();
   updateSeatTimers();
+  if (state.view === "messages") scrollMessages();
+  mountSeatScanner();
 }
 
 async function refresh(view = state.view) {
   state.view = view;
   await loadData();
+  if (view === "messages") {
+    if (state.user.role === "student") await openStudentThread();
+    else if (state.thread) await openThread(state.thread.thread.id);
+  }
+  if (view === "qr") await loadQrSheet();
   render();
 }
 
@@ -1336,6 +1438,8 @@ async function runAction(action, id) {
     await api(`/bookings/${id}/checkin`, { method: "POST" });
   if (action === "desk-checkout")
     await api(`/bookings/${id}/checkout`, { method: "POST" });
+  if (action === "restore-session")
+    await api(`/admin/bookings/${id}/restore`, { method: "POST" });
 }
 
 document.addEventListener("click", async (event) => {
@@ -1346,6 +1450,7 @@ document.addEventListener("click", async (event) => {
   if (view) {
     state.deskMode = false;
     state.menuOpen = false;
+    if (view === "scan") state.scan = null;
     try {
       await refresh(view);
     } catch (error) {
@@ -1381,6 +1486,7 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (await handlePlannerAction(action, event)) return;
   if (action.startsWith("station-")) {
     await handleStationAction(action, event);
     return;
@@ -1388,6 +1494,46 @@ document.addEventListener("click", async (event) => {
   if (action === "toggle-timers") {
     state.timersOpen = !state.timersOpen;
     render();
+    return;
+  }
+  if (action?.startsWith("user-")) {
+    const id = event.target.closest("[data-id]")?.dataset.id;
+    const user = state.users.find((item) => Number(item.id) === Number(id));
+    if (action === "user-close") { state.userEdit = null; state.userPassword = null; render(); return; }
+    if (action === "user-edit") { state.userEdit = id; state.userPassword = null; render(); return; }
+    if (action === "user-password") { state.userPassword = id; state.userEdit = null; render(); return; }
+    if (!user) return;
+    const prompts = {
+      "user-deactivate": `Deactivate ${user.fullName}? They will not be able to sign in, and any current or upcoming bookings will be cancelled.`,
+      "user-delete": `Delete ${user.fullName}? Their personal details are removed for good. If they have booking history it is kept anonymously for reports.`,
+    };
+    if (prompts[action] && !window.confirm(prompts[action])) return;
+    try {
+      const result = action === "user-delete"
+        ? await api(`/admin/users/${id}`, { method: "DELETE" })
+        : await api(`/admin/users/${id}/status`, { method: "PATCH", body: JSON.stringify({ isActive: action === "user-reactivate" }) });
+      toast(result.message);
+      await refresh("users");
+    } catch (error) {
+      toast(error.message, "info");
+    }
+    return;
+  }
+  if (action === "desk-student") {
+    // Open the reception desk with this seat's student selected and their booking loaded.
+    const seat = state.seats.find((item) => Number(item.id) === Number(event.target.closest("[data-id]").dataset.id));
+    if (!seat?.bookingStudentId) return;
+    const student = { id: seat.bookingStudentId, fullName: seat.bookingStudentName, registrationNumber: seat.bookingStudentReg, email: seat.bookingStudentEmail };
+    state.deskStudents = [student];
+    state.deskStudent = student;
+    state.deskMode = false;
+    state.menuOpen = false;
+    try {
+      await loadDeskBooking();
+      await refresh("desk");
+    } catch (error) {
+      toast(error.message, "info");
+    }
     return;
   }
   if (action === "open-floor" || action === "open-seat") {
@@ -1427,6 +1573,80 @@ document.addEventListener("click", async (event) => {
     localStorage.removeItem("mubas_token");
     state.user = null;
     state.view = "login";
+    render();
+    return;
+  }
+  if (action === "open-thread") {
+    try {
+      await openThread(event.target.closest("[data-id]").dataset.id);
+      render();
+    } catch (error) {
+      toast(error.message, "info");
+    }
+    return;
+  }
+  if (action === "close-thread") {
+    state.thread = null;
+    state.messageTo = null;
+    render();
+    return;
+  }
+  if (action === "message-user" || action === "message-admins") {
+    const button = event.target.closest("[data-action]");
+    const target = action === "message-admins" ? { id: "admins", name: "Administrators", detail: "Library administrators" } : { id: Number(button.dataset.id), name: button.dataset.name, detail: button.dataset.detail };
+    try {
+      await startConversation(target);
+    } catch (error) {
+      toast(error.message, "info");
+    }
+    return;
+  }
+  if (action === "scan-start") {
+    await startSeatScanner();
+    return;
+  }
+  if (action === "scan-again") {
+    state.scan = null;
+    render();
+    return;
+  }
+  if (action === "scan-do") {
+    try {
+      await doScan(event.target.closest("[data-scan]").dataset.scan);
+      await loadData();
+      render();
+    } catch (error) {
+      toast(error.message, "info");
+    }
+    return;
+  }
+  if (action === "qr-floor") {
+    state.qrFloor = Number(event.target.closest("[data-id]").dataset.id);
+    state.qrSheet = null;
+    render();
+    try {
+      await loadQrSheet();
+      render();
+    } catch (error) {
+      toast(error.message, "info");
+    }
+    return;
+  }
+  if (action === "print-qr") {
+    window.print();
+    return;
+  }
+  if (action === "report-days") {
+    state.reportDays = Number(event.target.closest("[data-id]").dataset.id);
+    try {
+      await refresh("reports");
+    } catch (error) {
+      toast(error.message, "info");
+    }
+    return;
+  }
+  if (action === "map-colour") {
+    state.mapColour = event.target.closest("[data-id]").dataset.id;
     render();
     return;
   }
@@ -1491,6 +1711,7 @@ document.addEventListener("click", async (event) => {
       "enable-seat": "Seat returned to service.",
       "desk-checkin": "Student checked in.",
       "desk-checkout": "Student checked out.",
+      "restore-session": "Session restored. The student can carry on studying.",
     };
     if (messages[action]) toast(messages[action]);
     if (
@@ -1526,6 +1747,31 @@ document.addEventListener("submit", async (event) => {
       state.user = result.user;
       state.view = "overview";
       await refresh();
+      if (await handlePendingScan()) render();
+      return;
+    }
+    if (form.id === "message-form") {
+      await sendMessage(form);
+      render();
+      return;
+    }
+    if (form.id === "scan-code-form") {
+      await openSeatScan(values.code);
+      render();
+      return;
+    }
+    if (form.id === "people-search-form") {
+      state.peopleResults = (await api(`/messages/people?query=${encodeURIComponent(values.query)}`)).people;
+      if (!state.peopleResults.length) toast("Nobody found with that name, email or number.", "info");
+      render();
+      return;
+    }
+    if (form.id === "finder-form") {
+      await runFinder(values);
+      return;
+    }
+    if (form.id === "feedback-form") {
+      await submitFeedback(form);
       return;
     }
     if (form.id === "reserve-form") {
@@ -1533,7 +1779,7 @@ document.addEventListener("submit", async (event) => {
         throw new Error("Select an available position first.");
       const result = await api("/bookings", {
         method: "POST",
-        body: JSON.stringify({ seatId: state.selectedSeat }),
+        body: JSON.stringify({ seatId: state.selectedSeat, holdFrom: values.holdFrom || null, durationMinutes: readDuration(values) || null }),
       });
       state.bookings = [
         result.booking,
@@ -1543,11 +1789,13 @@ document.addEventListener("submit", async (event) => {
       state.view = "booking";
       render();
       toast(
-        result.booking.moving
+        result.booking.advance
+          ? `${result.booking.seatCode} booked for ${slotLabel(values.holdFrom)}, ${formatMinutes(result.booking.requestedMinutes)}. Check in by scanning the seat QR code or at reception from ${rules().arrivalWindow} minutes before.`
+          : result.booking.moving
           ? `${result.booking.seatCode} reserved. When your session ends, check in at reception to move.`
           : result.booking.reservedNext
           ? `Seat reserved next. Go to reception when it frees at ${formatDate(result.booking.holdFrom)}.`
-          : `Seat reserved. Please check in with reception within ${rules().arrivalWindow} minutes.`,
+          : `Seat reserved for ${formatMinutes(result.booking.requestedMinutes)}. Please check in with reception within ${rules().arrivalWindow} minutes.`,
       );
       try {
         await refresh("booking");
@@ -1567,12 +1815,14 @@ document.addEventListener("submit", async (event) => {
         body: JSON.stringify({
           studentId: state.deskStudent.id,
           seatId: state.selectedSeat,
+          holdFrom: values.holdFrom || null,
+          durationMinutes: readDuration(values) || null,
         }),
       });
       state.deskMode = false;
       state.selectedSeat = null;
       await loadDeskBooking();
-      toast("Desk reservation created.");
+      toast(values.holdFrom && values.holdFrom !== "now" ? `Booked for ${slotLabel(values.holdFrom)}.` : "Desk reservation created.");
       await refresh("desk");
       return;
     }
@@ -1613,6 +1863,17 @@ document.addEventListener("submit", async (event) => {
       render();
       return;
     }
+    if (form.dataset.userForm) {
+      const id = form.dataset.id;
+      const result = form.dataset.userForm === "edit"
+        ? await api(`/admin/users/${id}`, { method: "PUT", body: JSON.stringify(values) })
+        : await api(`/admin/users/${id}/password`, { method: "POST", body: JSON.stringify(values) });
+      state.userEdit = null;
+      state.userPassword = null;
+      toast(result.message);
+      await refresh("users");
+      return;
+    }
     if (form.id === "user-form") {
       await api("/admin/users", {
         method: "POST",
@@ -1641,9 +1902,19 @@ setInterval(async () => {
   try {
     await loadData();
     // Re-rendering the camera station would restart its video, so leave that page alone.
-    if (state.view !== "station") render();
+    if (state.view !== "station" && !isTyping()) render();
   } catch {}
 }, 60000);
+// While a conversation is open, check for replies every 15 seconds.
+setInterval(async () => {
+  if (!state.user || state.view !== "messages") return;
+  try {
+    const before = state.thread?.messages.length;
+    if (state.thread) await openThread(state.thread.thread.id);
+    else await loadInbox();
+    if (!isTyping() && state.thread?.messages.length !== before) render();
+  } catch {}
+}, 15000);
 setInterval(async () => {
   if (!isStaff() || state.view !== "cameras") return;
   try {
@@ -1652,13 +1923,41 @@ setInterval(async () => {
   } catch {}
 }, 15000);
 
+// True while the user has unsent text in a field, so background refreshes do not wipe it.
+function isTyping() {
+  const active = document.activeElement;
+  return Boolean(active && ["TEXTAREA", "INPUT"].includes(active.tagName) && active.value);
+}
+
 (async () => {
+  captureScanFromUrl();
   if (!localStorage.getItem("mubas_token")) return render();
   try {
     state.user = (await api("/auth/me")).user;
     await refresh();
+    if (await handlePendingScan()) render();
   } catch {
     localStorage.removeItem("mubas_token");
     render();
   }
 })();
+
+// Users page search and filter: hide rows in place so the cursor stays in the search box.
+function applyUserFilters() {
+  let shown = 0;
+  state.users.forEach((user) => {
+    const row = document.querySelector(`[data-user-row="${user.id}"]`);
+    const match = userMatches(user);
+    if (row) row.hidden = !match;
+    if (match) shown += 1;
+  });
+  const count = document.querySelector("#user-count");
+  if (count) count.textContent = `${shown} of ${state.users.length} ${state.users.length === 1 ? "user" : "users"}`;
+}
+document.addEventListener("input", (event) => {
+  if (event.target.id === "user-search") { state.userSearch = event.target.value; applyUserFilters(); }
+});
+document.addEventListener("change", (event) => {
+  if (event.target.id === "scan-photo") scanPhoto(event.target.files?.[0]);
+  if (event.target.id === "user-role-filter") { state.userRole = event.target.value; applyUserFilters(); }
+});

@@ -7,18 +7,27 @@ const cron = require('node-cron');
 dotenv.config();
 
 const db = require('./config/db');
-const { bootstrapDatabase, maintainBookings } = require('./services/library');
+const { bootstrapDatabase, maintainBookings, refreshDemandProfiles } = require('./services/library');
 
 const app = express();
 
+// Behind Railway's proxy: use the visitor's real address (needed for the library Wi-Fi check on QR check-in).
+// Only the one proxy hop in front of the app is trusted, so visitors cannot fake their address. TRUST_PROXY overrides it.
+app.set('trust proxy', process.env.TRUST_PROXY !== undefined ? (Number(process.env.TRUST_PROXY) || false) : (process.env.RAILWAY_ENVIRONMENT ? 1 : false));
 app.use(cors());
 app.use(express.json());
+// Keeps the site out of search results during development. Set ALLOW_SEARCH_INDEXING=true when it is ready to launch.
+app.use((req, res, next) => {
+  if (process.env.ALLOW_SEARCH_INDEXING !== 'true') res.set('X-Robots-Tag', 'noindex, nofollow');
+  next();
+});
 app.use(express.static(path.join(__dirname, '../Frontend')));
 
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/seats', require('./routes/seats'));
 app.use('/api/bookings', require('./routes/bookings'));
 app.use('/api/notifications', require('./routes/notifications'));
+app.use('/api/messages', require('./routes/messages'));
 app.use('/api/admin', require('./routes/admin'));
 app.use('/api/camera', require('./routes/cameraIngest'));
 
@@ -49,6 +58,10 @@ async function startServer() {
     await bootstrapDatabase();
     await maintainBookings();
     cron.schedule('* * * * *', () => maintainBookings().catch((error) => console.error('Booking maintenance failed:', error.message)));
+    // Demand profiles are rebuilt once a day (02:15), plus once at start-up so new deployments have data.
+    const refreshDemand = () => refreshDemandProfiles().then((result) => console.log(`Demand profiles refreshed (${result.historyDays} days of history${result.ready ? '' : ', using default limits until 7 days'})`)).catch((error) => console.error('Demand profile refresh failed:', error.message));
+    cron.schedule('15 2 * * *', refreshDemand);
+    refreshDemand();
     app.listen(process.env.PORT || 5000, () => console.log(`Server running on port ${process.env.PORT || 5000}`));
   } catch (error) {
     console.error('MySQL connection or setup failed:', describeError(error));
