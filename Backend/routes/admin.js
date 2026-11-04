@@ -277,14 +277,6 @@ function checkSetting(key, value) {
   }
   if (['allow_weekend_bookings', 'notifications_enabled'].includes(key)) return text === 'true' ? 'true' : 'false';
   if (key === 'library_networks') return text.slice(0, 255);
-  if (key === 'survey_busy_hours') {
-    let survey;
-    try { survey = JSON.parse(text); } catch { throw userError('The survey hours could not be read.'); }
-    if (!survey || typeof survey !== 'object' || Array.isArray(survey)) throw userError('The survey hours could not be read.');
-    const clean = {};
-    for (const [hour, share] of Object.entries(survey)) if (/^\d{1,2}$/.test(hour) && Number(hour) < 24) clean[Number(hour)] = Math.min(100, Math.max(0, Math.round(Number(share) || 0)));
-    return JSON.stringify(clean);
-  }
   const number = Number(text);
   if (!Number.isInteger(number) || number < 1 || number > 600) throw userError(`${key.replace(/_/g, ' ')} must be a whole number of minutes from 1 to 600.`);
   return String(number);

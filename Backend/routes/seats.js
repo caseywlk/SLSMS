@@ -1,7 +1,7 @@
 const express = require('express');
 const db = require('../config/db');
 const { verifyToken } = require('../middleware/auth');
-const { bookingRules, demandProfileReady, parseSlot, recordDemandSignal, settings } = require('../services/library');
+const { SURVEY_BUSY_HOURS, bookingRules, demandProfileReady, parseSlot, recordDemandSignal, settings } = require('../services/library');
 const router = express.Router();
 
 const seatFields = "s.seat_id AS id, s.seat_code AS code, s.section, s.floor, s.has_socket AS socket, s.seat_type AS type, s.layout_zone AS zone, s.layout_style AS layoutStyle, s.layout_row AS layoutRow, s.layout_side AS layoutSide, s.layout_position AS layoutPosition, s.status, COALESCE(b.status, n.status) AS bookingStatus, COALESCE(b.created_at, n.created_at) AS bookingCreatedAt, CASE WHEN b.booking_id IS NULL THEN COALESCE(n.hold_from, n.created_at) END AS bookingHoldFrom, COALESCE(b.session_start, n.session_start) AS sessionStart, COALESCE(b.session_end, n.session_end) AS sessionEnd, (b.booking_id IS NOT NULL AND n.booking_id IS NOT NULL) AS hasNextBooking";
@@ -76,8 +76,7 @@ router.get('/', verifyToken, async (req, res, next) => {
 // With ?hour=H it also returns each seat's demand and sentiment for that hour.
 // Survey answers as hourly busy-times rows, limited to opening hours.
 function surveyHours(rules, day) {
-  let survey = {};
-  try { survey = JSON.parse(rules.surveyBusyHours || '{}'); } catch {}
+  const survey = SURVEY_BUSY_HOURS;
   const open = Number((day === 0 ? rules.libraryOpenSunday : rules.libraryOpen).slice(0, 2));
   const closeHour = Number(rules.libraryClose.slice(0, 2));
   const close = closeHour <= open ? 24 : closeHour;

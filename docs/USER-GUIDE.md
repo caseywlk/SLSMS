@@ -71,7 +71,6 @@ Administrators can do everything a librarian can, plus:
   - "Almost free" and add-time windows.
   - Away-from-seat limits.
   - **Library Wi-Fi networks** for QR check-in. Set this before launch, otherwise QR check-in at seats without a camera works from any network.
-  - Busy hours from the student survey.
   - Opening hours, including the later Sunday opening (13:00).
 
 **First sign-in:** change the starting admin and librarian passwords straight away in **My profile**.

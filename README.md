@@ -80,7 +80,7 @@ Students see **Suggested for you right now** (free seats that are well rated and
 Seat values are never made up. Until the library has a week of real bookings:
 
 - **Every seat gets the longest session (4 h).** The popularity ranking only starts setting shorter limits on wanted seats once there are 7 days of real bookings.
-- **Busy times come from the student survey.** The share of students who said they like to study at each hour is entered in **Settings → Busy hours from the student survey** (`survey_busy_hours`). Students see it as "From the student survey"; after the first week real bookings take over.
+- **Busy times come from the student survey.** The MUBAS library survey (40 students: morning 53%, afternoon 40%, evening 25%) is built in (`SURVEY_BUSY_HOURS` in `Backend/services/library.js`); it is collected data, so it is not a setting. Students see it as "From the student survey"; after the first week real bookings take over.
 - **Ratings come only from students' own feedback** after their sessions. The floor plan's Rating and Popularity views appear once there is real data.
 
 An earlier version could add a made-up "sample week". The server now removes any such records at start-up (inactive `@sample.invalid` accounts with their sessions and ratings); `npm --prefix Backend run sample-data:remove` does the same by hand.

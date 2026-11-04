@@ -13,9 +13,6 @@ const defaults = {
   away_minutes_some: '15',
   away_minutes_busy: '10',
   library_networks: '',
-  // MUBAS library survey (40 students), "What time of day do you usually visit the library?": morning 8-12 21 (53%),
-  // afternoon 12-17 16 (40%), evening after 17 10 (25%). Used for busy times until there is a week of real bookings.
-  survey_busy_hours: '{"7":0,"8":53,"9":53,"10":53,"11":53,"12":40,"13":40,"14":40,"15":40,"16":40,"17":25,"18":25,"19":25,"20":25,"21":25,"22":25,"23":25}',
   session_min_minutes: '60',
   session_max_minutes: '240',
   library_open: '07:00',
@@ -25,6 +22,11 @@ const defaults = {
   allow_weekend_bookings: 'true',
   notifications_enabled: 'true'
 };
+
+// MUBAS library survey (40 students), "What time of day do you usually visit the library?": morning 8-12 21 (53%),
+// afternoon 12-17 16 (40%), evening after 17 10 (25%). Collected data, so fixed here rather than a setting.
+// Used for busy times until there is a week of real bookings; after that real use takes over.
+const SURVEY_BUSY_HOURS = {"7":0,"8":53,"9":53,"10":53,"11":53,"12":40,"13":40,"14":40,"15":40,"16":40,"17":25,"18":25,"19":25,"20":25,"21":25,"22":25,"23":25};
 
 const portalRole = (role) => ({ admin: 'admin', staff: 'librarian', librarian: 'librarian' }[String(role).toLowerCase()] || 'student');
 const minutes = (value, fallback) => Math.max(1, Number.parseInt(value, 10) || fallback);
@@ -52,7 +54,6 @@ function bookingRules(config) {
     awayBusy: minutes(config.away_minutes_busy, 10),
     // Networks (IP prefixes or CIDR ranges) a phone must be on to check in by QR at a seat without a camera. Empty: any network.
     libraryNetworks: String(config.library_networks || '').trim(),
-    surveyBusyHours: String(config.survey_busy_hours || '{}'),
     // Popularity-ranked session limits: most wanted seats get sessionMin, least wanted sessionMax.
     sessionMin: minutes(config.session_min_minutes, 60),
     sessionMax: minutes(config.session_max_minutes, 240),
@@ -519,6 +520,8 @@ async function bootstrapDatabase() {
   await db.query('CREATE TABLE IF NOT EXISTS seat_feedback (feedback_id INT PRIMARY KEY AUTO_INCREMENT, booking_id INT NOT NULL UNIQUE, seat_id INT NOT NULL, user_id INT NOT NULL, rating TINYINT NOT NULL, tags VARCHAR(255), would_return BOOLEAN NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (booking_id) REFERENCES bookings(booking_id), FOREIGN KEY (seat_id) REFERENCES seats(seat_id))');
   // Cameras used to mark unbooked seats occupied; seat status now comes from bookings only, so undo any leftovers.
   await db.query("UPDATE seats s SET s.status = 'available' WHERE s.status IN ('occupied', 'almostfree', 'booked') AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.seat_id = s.seat_id AND b.status IN ('upcoming', 'active'))");
+  // The survey hours used to be an editable setting; they are now fixed (SURVEY_BUSY_HOURS).
+  await db.query("DELETE FROM system_settings WHERE setting_key = 'survey_busy_hours'");
   for (const [key, value] of Object.entries(defaults)) await db.query('INSERT IGNORE INTO system_settings (setting_key, setting_value) VALUES (?, ?)', [key, value]);
   await syncFloorPlanSeats();
   // Hosted databases must supply their own starting passwords; the demo defaults only apply to a local database.
@@ -667,4 +670,4 @@ async function maintainBookings() {
   }
 }
 
-module.exports = { minutesUntilClose, openingTime, awayAllowance, checkInBooking, checkOutBooking, checkPresence, finishSession, notifyStaff, onLibraryNetwork, statusError, CAMERA_STALE_SECONDS, RESTORE_MINUTES, WANTING_SQL, audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, demandProfileReady, maintainBookings, notify, notifyNextInQueue, parseSlot, portalRole, promptFeedback, refreshDemandProfiles, sessionLimitFor, settings, syncSeatStatus, recordDemandSignal, HOURS_SQL, QUEUE_WINDOW_SQL };
+module.exports = { SURVEY_BUSY_HOURS, minutesUntilClose, openingTime, awayAllowance, checkInBooking, checkOutBooking, checkPresence, finishSession, notifyStaff, onLibraryNetwork, statusError, CAMERA_STALE_SECONDS, RESTORE_MINUTES, WANTING_SQL, audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, demandProfileReady, maintainBookings, notify, notifyNextInQueue, parseSlot, portalRole, promptFeedback, refreshDemandProfiles, sessionLimitFor, settings, syncSeatStatus, recordDemandSignal, HOURS_SQL, QUEUE_WINDOW_SQL };
