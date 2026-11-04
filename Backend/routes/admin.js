@@ -3,7 +3,7 @@ const bcrypt = require('bcryptjs');
 const db = require('../config/db');
 const { requireRole, verifyToken } = require('../middleware/auth');
 const QRCode = require('qrcode');
-const { audit, awayAllowance, bookingRules, createImmediateBooking, notify, settings, syncSeatStatus, CAMERA_STALE_SECONDS, QUEUE_WINDOW_SQL, RESTORE_MINUTES, WANTING_SQL } = require('../services/library');
+const { audit, awayAllowance, bookingRules, createImmediateBooking, defaults, notify, settings, syncSeatStatus, CAMERA_STALE_SECONDS, QUEUE_WINDOW_SQL, RESTORE_MINUTES, WANTING_SQL } = require('../services/library');
 const { buildReport } = require('../services/reports');
 const { checkEmail, checkRegNumber } = require('../services/identity');
 
@@ -142,6 +142,7 @@ router.post('/seats/:id/release', verifyToken, requireRole('librarian', 'admin')
     if (seats[0].status === 'out_of_service') throw Object.assign(new Error('Return this seat to service before releasing it.'), { status: 400 });
     const [bookings] = await connection.query("SELECT booking_id, user_id FROM bookings WHERE seat_id = ? AND status IN ('upcoming', 'active') FOR UPDATE", [req.params.id]);
     await connection.query("UPDATE bookings SET status = 'cancelled' WHERE seat_id = ? AND status IN ('upcoming', 'active')", [req.params.id]);
+    if (bookings.length) await connection.query('UPDATE checkins SET checkout_time = NOW() WHERE checkout_time IS NULL AND booking_id IN (?)', [bookings.map((booking) => booking.booking_id)]);
     await connection.query("UPDATE seats SET status = 'available' WHERE seat_id = ?", [req.params.id]);
     for (const booking of bookings) await notify(connection, booking.user_id, booking.booking_id, 'release', `Your booking for ${seats[0].seat_code} was released by library staff.`);
     await audit(connection, req.user.userId, 'SEAT_RELEASED', 'seats', req.params.id, seats[0].seat_code);
@@ -177,7 +178,7 @@ router.patch('/seats/:id/status', verifyToken, requireRole('librarian', 'admin')
 });
 
 router.get('/users', verifyToken, requireRole('admin'), async (req, res, next) => { try { const [users] = await db.query('SELECT user_id AS id, student_id AS studentId, full_name AS fullName, email, role, is_active AS isActive, created_at AS createdAt FROM users ORDER BY created_at DESC'); res.json({ users }); } catch (error) { next(error); } });
-router.post('/users', verifyToken, requireRole('admin'), async (req, res, next) => { try { const { fullName, email, password, role = 'Staff', studentId = null } = req.body; if (!fullName || !email || !password) return res.status(400).json({ error: 'Name, email, and password are required.' }); let cleanEmail; try { cleanEmail = checkEmail(email); } catch (error) { return res.status(400).json({ error: error.message }); } if (password.length < 8) return res.status(400).json({ error: 'The password needs at least 8 characters.' }); const [result] = await db.query('INSERT INTO users (student_id, full_name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, NOW())', [studentId, fullName, cleanEmail, await bcrypt.hash(password, 12), role === 'Admin' ? 'Admin' : 'Staff']); res.status(201).json({ id: result.insertId }); } catch (error) { next(error); } });
+router.post('/users', verifyToken, requireRole('admin'), async (req, res, next) => { try { const { fullName, email, password, role = 'Staff', studentId = null } = req.body; if (!fullName || !email || !password) return res.status(400).json({ error: 'Name, email, and password are required.' }); let cleanEmail; try { cleanEmail = checkEmail(email); } catch (error) { return res.status(400).json({ error: error.message }); } if (password.length < 8) return res.status(400).json({ error: 'The password needs at least 8 characters.' }); const [taken] = await db.query('SELECT user_id FROM users WHERE email = ?', [cleanEmail]); if (taken.length) return res.status(409).json({ error: 'An account with this email already exists.' }); const [result] = await db.query('INSERT INTO users (student_id, full_name, email, password_hash, role, is_active, created_at) VALUES (?, ?, ?, ?, ?, 1, NOW())', [studentId, fullName, cleanEmail, await bcrypt.hash(password, 12), role === 'Admin' ? 'Admin' : 'Staff']); res.status(201).json({ id: result.insertId }); } catch (error) { next(error); } });
 // ---------- User management (admin) ----------
 const ROLE_VALUES = { student: 'Student', librarian: 'Staff', staff: 'Staff', admin: 'Admin' };
 const userError = (message, status = 400) => Object.assign(new Error(message), { status });
@@ -266,6 +267,41 @@ router.delete('/users/:id', verifyToken, requireRole('admin'), (req, res) => wit
 
 router.get('/reports', verifyToken, requireRole('librarian', 'admin'), async (req, res, next) => { try { res.json(await buildReport(Number(req.query.days) || 30)); } catch (error) { next(error); } });
 router.get('/settings', verifyToken, requireRole('admin'), async (req, res, next) => { try { res.json({ settings: await settings() }); } catch (error) { next(error); } });
-router.put('/settings', verifyToken, requireRole('admin'), async (req, res, next) => { try { for (const [key, value] of Object.entries(req.body.settings || {})) await db.query('INSERT INTO system_settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)', [key, String(value)]); res.json({ settings: await settings() }); } catch (error) { next(error); } });
+// Only known settings, with sensible values, can be saved (a typo in a time or number would otherwise break bookings).
+function checkSetting(key, value) {
+  const text = String(value ?? '').trim();
+  if (!Object.prototype.hasOwnProperty.call(defaults, key)) throw userError(`Unknown setting: ${key}.`);
+  if (['library_open', 'library_open_sunday', 'library_close'].includes(key)) {
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(text)) throw userError('Opening and closing times must look like 07:00 or 22:30.');
+    return text;
+  }
+  if (['allow_weekend_bookings', 'notifications_enabled'].includes(key)) return text === 'true' ? 'true' : 'false';
+  if (key === 'library_networks') return text.slice(0, 255);
+  if (key === 'survey_busy_hours') {
+    let survey;
+    try { survey = JSON.parse(text); } catch { throw userError('The survey hours could not be read.'); }
+    if (!survey || typeof survey !== 'object' || Array.isArray(survey)) throw userError('The survey hours could not be read.');
+    const clean = {};
+    for (const [hour, share] of Object.entries(survey)) if (/^\d{1,2}$/.test(hour) && Number(hour) < 24) clean[Number(hour)] = Math.min(100, Math.max(0, Math.round(Number(share) || 0)));
+    return JSON.stringify(clean);
+  }
+  const number = Number(text);
+  if (!Number.isInteger(number) || number < 1 || number > 600) throw userError(`${key.replace(/_/g, ' ')} must be a whole number of minutes from 1 to 600.`);
+  return String(number);
+}
+
+router.put('/settings', verifyToken, requireRole('admin'), async (req, res, next) => {
+  try {
+    const entries = Object.entries(req.body.settings || {}).map(([key, value]) => [key, checkSetting(key, value)]);
+    const merged = { ...await settings(), ...Object.fromEntries(entries) };
+    if (Number(merged.session_min_minutes) > Number(merged.session_max_minutes)) throw userError('The shortest session cannot be longer than the longest session.');
+    for (const [key, value] of entries) await db.query('INSERT INTO system_settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)', [key, value]);
+    await audit(db, req.user.userId, 'SETTINGS_UPDATED', 'system_settings', null, entries.map(([key]) => key).join(', ').slice(0, 250));
+    res.json({ settings: await settings() });
+  } catch (error) {
+    if (error.status) return res.status(error.status).json({ error: error.message });
+    next(error);
+  }
+});
 
 module.exports = router;

@@ -4,7 +4,7 @@ const jwt = require('jsonwebtoken');
 const db = require('../config/db');
 const { verifyToken } = require('../middleware/auth');
 const { portalRole } = require('../services/library');
-const { checkFullName, checkStudentIdentity, normaliseRegNumber } = require('../services/identity');
+const { checkEmail, checkFullName, checkStudentIdentity, normaliseRegNumber } = require('../services/identity');
 const router = express.Router();
 
 const tokenFor = (user) => jwt.sign({ userId: user.user_id, role: portalRole(user.role), email: user.email }, process.env.JWT_SECRET, { expiresIn: '8h' });
@@ -31,13 +31,41 @@ router.post('/register', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+// Slows down password guessing: after 10 wrong passwords for an account (or from one address) in 15 minutes, wait.
+const FAILED_LIMIT = 10;
+const FAILED_WINDOW_MS = 15 * 60 * 1000;
+const failedLogins = new Map();
+const failureKeys = (req, identifier) => [`id:${identifier.toLowerCase()}`, `ip:${req.ip}`];
+function tooManyFailures(keys) {
+  const now = Date.now();
+  return keys.some((key) => {
+    const entry = failedLogins.get(key);
+    if (entry && now - entry.first > FAILED_WINDOW_MS) failedLogins.delete(key);
+    return (failedLogins.get(key)?.count || 0) >= FAILED_LIMIT;
+  });
+}
+function recordFailure(keys) {
+  const now = Date.now();
+  if (failedLogins.size > 10000) failedLogins.clear();
+  for (const key of keys) {
+    const entry = failedLogins.get(key);
+    failedLogins.set(key, entry && now - entry.first <= FAILED_WINDOW_MS ? { first: entry.first, count: entry.count + 1 } : { first: now, count: 1 });
+  }
+}
+
 router.post('/login', async (req, res, next) => {
   try {
     const identifier = String(req.body.identifier || req.body.email || '').trim();
     const { password } = req.body;
+    const keys = failureKeys(req, identifier);
+    if (tooManyFailures(keys)) return res.status(429).json({ error: 'Too many wrong passwords. Wait 15 minutes and try again, or ask at the library desk to reset your password.' });
     // Registration numbers can be typed with dashes or in lower case (bis-23-me-019).
     const [rows] = await db.query('SELECT * FROM users WHERE (email = ? OR student_id = ? OR student_id = ?) AND is_active = 1', [identifier.toLowerCase(), identifier, normaliseRegNumber(identifier)]);
-    if (!rows.length || !password || !(await bcrypt.compare(password, rows[0].password_hash))) return res.status(401).json({ error: 'Incorrect email or password.' });
+    if (!rows.length || !password || !(await bcrypt.compare(password, rows[0].password_hash))) {
+      recordFailure(keys);
+      return res.status(401).json({ error: 'Incorrect email or password.' });
+    }
+    failedLogins.delete(keys[0]);
     res.json({ token: tokenFor(rows[0]), user: userData(rows[0]) });
   } catch (error) { next(error); }
 });
@@ -46,10 +74,16 @@ router.get('/me', verifyToken, async (req, res, next) => { try { const [rows] = 
 
 router.put('/profile', verifyToken, async (req, res, next) => {
   try {
-    const fullName = String(req.body.fullName || '').trim();
-    const email = String(req.body.email || '').trim().toLowerCase();
     const password = String(req.body.password || '');
-    if (!fullName || !email) return res.status(400).json({ error: 'Full name and email are required.' });
+    // The same rules as registration: a real name and a MUBAS email address.
+    let fullName;
+    let email;
+    try {
+      fullName = checkFullName(req.body.fullName);
+      email = checkEmail(req.body.email);
+    } catch (error) {
+      return res.status(400).json({ error: error.message });
+    }
     if (password && password.length < 8) return res.status(400).json({ error: 'A new password must contain at least 8 characters.' });
     const [existing] = await db.query('SELECT user_id FROM users WHERE email = ? AND user_id != ?', [email, req.user.userId]);
     if (existing.length) return res.status(409).json({ error: 'That email address is already in use.' });

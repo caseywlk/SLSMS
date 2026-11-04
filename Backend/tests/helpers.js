@@ -33,6 +33,8 @@ async function setUp(databaseName) {
   const db = require(path.join(backend, 'config/db'));
   const library = require(path.join(backend, 'services/library'));
   await library.bootstrapDatabase();
+  // Open all day, so the tests do not depend on the time they are run (suites that test hours set their own).
+  await db.query("UPDATE system_settings SET setting_value = '00:00' WHERE setting_key IN ('library_open', 'library_open_sunday', 'library_close')");
 
   const app = express();
   app.use(express.json());

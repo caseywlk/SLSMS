@@ -66,6 +66,12 @@ function libraryNow() {
 
 // Start times every 15 minutes (the same step as the 15-minute check-in window) for the rest of today
 // and all of tomorrow, while the library is open and there is time for at least a 30-minute session.
+// Opening time on a date ("YYYY-MM-DD"): later on Sundays.
+function openingOn(date) {
+  const sunday = new Date(`${date}T12:00:00Z`).getUTCDay() === 0;
+  return (sunday && rules().libraryOpenSunday) || rules().libraryOpen || "07:00";
+}
+
 function bookingSlots() {
   const [date, time] = libraryNow().split(" ");
   const open = plannerTimeToMinutes(rules().libraryOpen || "07:00");
@@ -73,15 +79,30 @@ function bookingSlots() {
   const close = plannerTimeToMinutes(rules().libraryClose || "22:00");
   const latest = Math.min((close <= open ? close + 1440 : close) - MIN_STUDY_MINUTES, 1440 - SLOT_STEP_MINUTES);
   const nowMinutes = plannerTimeToMinutes(time);
-  const range = (from) => {
+  const range = (from, day) => {
     const slots = [];
-    for (let minutes = Math.ceil(Math.max(from, open) / SLOT_STEP_MINUTES) * SLOT_STEP_MINUTES; minutes <= latest; minutes += SLOT_STEP_MINUTES) slots.push(minutes);
+    for (let minutes = Math.ceil(Math.max(from, plannerTimeToMinutes(openingOn(day))) / SLOT_STEP_MINUTES) * SLOT_STEP_MINUTES; minutes <= latest; minutes += SLOT_STEP_MINUTES) slots.push(minutes);
     return slots;
   };
   return [
-    { label: "Today", date, minutes: range(nowMinutes + 1) },
-    { label: "Tomorrow", date: addDays(date, 1), minutes: range(open) },
+    { label: "Today", date, minutes: range(nowMinutes + 1, date) },
+    { label: "Tomorrow", date: addDays(date, 1), minutes: range(0, addDays(date, 1)) },
   ];
+}
+
+// True while the library is open with time for at least a short session, so "Now" can be offered.
+function libraryOpenNow() {
+  const [date, time] = libraryNow().split(" ");
+  const closeTime = plannerTimeToMinutes(rules().libraryClose || "22:00");
+  const close = closeTime <= plannerTimeToMinutes(rules().libraryOpen || "07:00") ? closeTime + 1440 : closeTime;
+  let now = plannerTimeToMinutes(time);
+  let day = date;
+  // Just after midnight still belongs to the previous day when the library closes after midnight.
+  if (close > 1440 && now < close - 1440) {
+    now += 1440;
+    day = addDays(date, -1);
+  }
+  return now >= plannerTimeToMinutes(openingOn(day)) && close - now >= MIN_STUDY_MINUTES;
 }
 
 function firstSlotValue() {
@@ -90,7 +111,7 @@ function firstSlotValue() {
 }
 
 function advancePolicy(value) {
-  return note("calendar", `Book for ${slotLabel(value)}`, `<p>The seat stays open for others until then. Check in at the reception desk from ${rules().arrivalWindow} minutes before your time; if you don’t arrive within ${rules().arrivalWindow + rules().releaseWarning} minutes, the booking is released.</p>`);
+  return note("calendar", `Book for ${slotLabel(value)}`, `<p>The seat stays open for others until then. Check in by scanning the seat’s QR code or at the reception desk, from ${rules().arrivalWindow} minutes before your time; if you don’t arrive within ${rules().arrivalWindow + rules().releaseWarning} minutes, the booking is released.</p>`);
 }
 
 function slotLabel(value) {
@@ -111,6 +132,7 @@ function whenSelect(selected = "now", allowNow = true, nowLabel = "Now") {
       })
       .join("")}</optgroup>`)
     .join("");
+  allowNow = allowNow && libraryOpenNow();
   return `<select name="holdFrom" class="when-select">${allowNow ? `<option value="now" ${selected === "now" ? "selected" : ""}>${nowLabel}</option>` : ""}${options}</select>`;
 }
 

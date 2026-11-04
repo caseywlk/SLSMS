@@ -5,23 +5,22 @@ const { normaliseRole } = require('../middleware/auth');
 
 const router = express.Router();
 
-// Accepts either an external detector's integration key or a signed-in staff member (the in-app phone camera station).
-function isAuthorisedCamera(req) {
+// Accepts either an external detector's integration key or a signed-in, still active staff member (the in-app phone camera station).
+async function isAuthorisedCamera(req) {
   const integrationKey = process.env.CAMERA_INGEST_KEY;
   if (integrationKey && req.get('x-camera-key') === integrationKey) return true;
   const token = String(req.get('authorization') || '').split(' ')[1];
   if (!token) return false;
-  try {
-    return ['librarian', 'admin'].includes(normaliseRole(jwt.verify(token, process.env.JWT_SECRET).role));
-  } catch {
-    return false;
-  }
+  let decoded;
+  try { decoded = jwt.verify(token, process.env.JWT_SECRET); } catch { return false; }
+  const [[account]] = await db.query('SELECT role, is_active FROM users WHERE user_id = ?', [decoded.userId]);
+  return Boolean(account && Number(account.is_active) && ['librarian', 'admin'].includes(normaliseRole(account.role)));
 }
 
 // Cameras only confirm what they see; they never change seat status or bookings.
 // Librarians compare these observations with bookings on the Cameras page.
 router.post('/observations', async (req, res, next) => {
-  if (!isAuthorisedCamera(req)) return res.status(401).json({ error: 'Sign in as library staff or provide a valid camera integration key.' });
+  if (!await isAuthorisedCamera(req).catch(() => false)) return res.status(401).json({ error: 'Sign in as library staff or provide a valid camera integration key.' });
 
   const cameraName = String(req.body.cameraName || '').trim().slice(0, 100);
   const observations = Array.isArray(req.body.observations) ? req.body.observations : [];

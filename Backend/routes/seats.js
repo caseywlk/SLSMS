@@ -75,10 +75,10 @@ router.get('/', verifyToken, async (req, res, next) => {
 // Typical demand by hour for a weekday (0 = Sunday, default today), to show when the library is busy.
 // With ?hour=H it also returns each seat's demand and sentiment for that hour.
 // Survey answers as hourly busy-times rows, limited to opening hours.
-function surveyHours(rules) {
+function surveyHours(rules, day) {
   let survey = {};
   try { survey = JSON.parse(rules.surveyBusyHours || '{}'); } catch {}
-  const open = Number(rules.libraryOpen.slice(0, 2));
+  const open = Number((day === 0 ? rules.libraryOpenSunday : rules.libraryOpen).slice(0, 2));
   const closeHour = Number(rules.libraryClose.slice(0, 2));
   const close = closeHour <= open ? 24 : closeHour;
   const hours = [];
@@ -106,10 +106,12 @@ router.get('/demand', verifyToken, async (req, res, next) => {
       hours: hours.map((row) => ({ hour: Number(row.hour), demand: Number(row.demand), busySeats: Number(row.busySeats), quietSeats: Number(row.quietSeats), seats: Number(row.seats) })),
       source: 'bookings',
     };
+    // Sundays: only the hours the library is open.
+    if (day === 0) response.hours = response.hours.filter((row) => row.hour >= Number(rules.libraryOpenSunday.slice(0, 2)));
     // Until there is a week of real bookings, busy times come from the student survey (when students like to study).
     if (!response.ready) {
       response.source = 'survey';
-      response.hours = surveyHours(rules);
+      response.hours = surveyHours(rules, day);
     }
     if (req.query.hour !== undefined) {
       const [seats] = await db.query('SELECT seat_id AS seatId, demand_score AS demandScore, sentiment_score AS sentimentScore, sample_count AS sampleCount FROM seat_demand_profile WHERE day_of_week = ? AND hour_of_day = ?', [day, Number.parseInt(req.query.hour, 10) || 0]);

@@ -1,7 +1,7 @@
 const express = require('express');
 const db = require('../config/db');
 const { requireRole, verifyToken } = require('../middleware/auth');
-const { audit, awayAllowance, bookingRules, checkInBooking, checkOutBooking, checkPresence, createImmediateBooking, notify, notifyNextInQueue, promptFeedback, recordDemandSignal, sessionLimitFor, settings, statusError, syncSeatStatus, CAMERA_STALE_SECONDS, QUEUE_WINDOW_SQL, WANTING_SQL } = require('../services/library');
+const { audit, awayAllowance, minutesUntilClose, bookingRules, checkInBooking, checkOutBooking, checkPresence, createImmediateBooking, notify, notifyNextInQueue, promptFeedback, recordDemandSignal, sessionLimitFor, settings, statusError, syncSeatStatus, CAMERA_STALE_SECONDS, QUEUE_WINDOW_SQL, WANTING_SQL } = require('../services/library');
 
 const router = express.Router();
 const format = (row) => ({
@@ -165,6 +165,10 @@ router.post('/:id/extend', verifyToken, requireRole('student', 'librarian', 'adm
     if (!Number.isInteger(requested) || requested < 1 || requested > allowance) throw Object.assign(new Error(`Choose up to ${allowance} extra minutes.`), { status: 400 });
     if (Number(booking.seconds_left) <= 0) throw Object.assign(new Error('This session has already ended.'), { status: 409 });
     if (Number(booking.seconds_left) > rules.extensionWindow * 60) throw Object.assign(new Error(`Extra time can be added during the last ${rules.extensionWindow} minutes of the session.`), { status: 409 });
+    // Extra time never runs past closing time.
+    const untilClose = minutesUntilClose(rules, booking.session_end);
+    if (!untilClose) throw Object.assign(new Error(`The library closes at ${rules.libraryClose}, so no more time can be added.`), { status: 409 });
+    if (requested > untilClose) throw Object.assign(new Error(`The library closes at ${rules.libraryClose}. You can add up to ${untilClose} minutes.`), { status: 400 });
     const [next] = await connection.query("SELECT DATE_FORMAT(COALESCE(hold_from, created_at), '%H:%i') AS starts_at, GREATEST(0, TIMESTAMPDIFF(MINUTE, ?, COALESCE(hold_from, created_at))) AS minutes_free FROM bookings WHERE seat_id = ? AND status = 'upcoming' AND booking_id <> ? AND COALESCE(hold_from, created_at) < TIMESTAMPADD(MINUTE, ?, ?) ORDER BY COALESCE(hold_from, created_at) LIMIT 1 FOR UPDATE", [booking.session_end, booking.seat_id, booking.booking_id, requested, booking.session_end]);
     if (next.length && Number(next[0].minutes_free) <= 0) throw Object.assign(new Error('Another student has reserved this seat next, so this session cannot be extended.'), { status: 409 });
     if (next.length) throw Object.assign(new Error(`This seat is booked from ${next[0].starts_at}. You can add up to ${next[0].minutes_free} minutes.`), { status: 409 });

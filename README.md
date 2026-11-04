@@ -1,6 +1,6 @@
-# MUBAS Smart Library Seat Management Frontend
+# MUBAS Smart Library Seat Management System
 
-This responsive browser interface implements the project design for the Student Portal, Librarian Dashboard, and Super Admin Panel. It reads and writes real records through the Express API and the `mubas_seats` MySQL database.
+A web application (phone and desktop browsers) with a Student Portal, Librarian Dashboard and Super Admin Panel. The Node.js/Express API stores everything in a MySQL database (`mubas_seats`).
 
 The interactive floor-plan view contains 618 individually selectable positions. It models the supplied partition geometry: the visual divider lines are physical partitions, while the selectable coloured blocks are the actual cubicles and computer stations.
 
@@ -11,8 +11,8 @@ The interactive floor-plan view contains 618 individually selectable positions. 
 
 - **Who can register:** only MUBAS students. The email must end in `@mubas.ac.mw`, and the registration number must look like `BIS/23/ME/019` (dashes, spaces or lower case are accepted and stored in that standard form; the intake year must be within the last 10 years). If the email starts with a programme and year (`bis23-…`), it must match the registration number. Students can sign in with their email or registration number.
 
-- A student books a position **now**, **later today**, or **tomorrow** (15-minute slots during library hours). A booking for later leaves the seat open for others until 15 minutes before its time; two bookings on the same seat can never overlap.
-- Each booking has a 15-minute arrival window (from its start time). The study session starts only after reception checks the student in; check-in opens 15 minutes early. A late check-in during the extra 10-minute warning period is allowed, but the late time is deducted from the session.
+- A student books a position **now**, **later today**, or **tomorrow** (15-minute slots during library hours). Bookings are refused while the library is closed (on Sundays it opens later: 13:00 by default, Settings → *Opens on Sunday*), and no session (or extra time) runs past closing time. A booking for later leaves the seat open for others until 15 minutes before its time; two bookings on the same seat can never overlap.
+- Each booking has a 15-minute arrival window (from its start time). The study session starts only after the student checks in (QR code at the seat, or at reception); check-in opens 15 minutes early. A late check-in during the extra 10-minute warning period is allowed, but the late time is deducted from the session.
 - Students check in and out either at reception (a librarian or administrator searches by registration number, name, or email, and can also book on a student's behalf) or by **scanning the QR code on the seat**. A QR check-in only works when the seat camera sees someone at the seat, or, for seats without a camera, when the phone is on the library Wi-Fi (Settings → QR check-in; empty = any network). Scanning again says "I'm back" (resets the away timer) or checks out. Scanning a seat someone else holds says it is booked by another student (or a lecturer) and until when. Administrators print the codes from **Seat QR codes**. Students with a booking scan from **Scan seat QR** in the app (live camera, a photo of the code, or typing the seat code), or with their phone's camera app, which opens the same page.
 - After 15 minutes without check-in the student gets a final warning; after another 5 minutes the booking is released automatically (both times are settings).
 - In the last 15 minutes of a session the seat is **Almost free**: another student can reserve it next. If nobody does, the student can add time in the last 10 minutes, up to the seat's popularity-ranked limit in total (no fixed maximum). If somebody does, the student may book another seat in the last 10 minutes and move.
@@ -21,7 +21,7 @@ The interactive floor-plan view contains 618 individually selectable positions. 
 ## Demand-aware booking (panel feedback)
 
 - **Demand profiles.** Once a day (02:15, and at start-up) `refreshDemandProfiles()` rebuilds `seat_demand_profile` with plain SQL: for every seat, weekday, and opening hour, `demand_score` is the share of the last 4 weeks in which the seat was in use at that hour (completed bookings, using the real check-out time). `sentiment_score` combines seat ratings (70%) and "would return" answers (30%) from the last 90 days.
-- **Popularity-ranked session limits (no fixed lengths).** Every day each seat gets a popularity score for every weekday and hour: how often it is occupied (40%), how quickly it is rebooked after someone leaves (25%), turned-away demand — refused booking attempts and "Find me a seat" picks (20%) — and how much students like it (15%). Seats are ranked within each hour and placed on a sliding scale: the most wanted get the shortest sessions (1 h), the least wanted the longest (4 h) (Settings → *Shortest/Longest session*). The rank only takes full effect for seats in genuinely high demand (score ≥ 0.7), so a rarely used seat is never cut short just for ranking first. Students choose their own length up to that limit; extra time at the end is limited the same way. Until there are 7 days of history, everyone gets the middle of the scale (2 h 30).
+- **Popularity-ranked session limits (no fixed lengths).** Every day each seat gets a popularity score for every weekday and hour: how often it is occupied (40%), how quickly it is rebooked after someone leaves (25%), turned-away demand — refused booking attempts and "Find me a seat" picks (20%) — and how much students like it (15%). Seats are ranked within each hour and placed on a sliding scale: the most wanted get the shortest sessions (1 h), the least wanted the longest (4 h) (Settings → *Shortest/Longest session*). The rank only takes full effect for seats in genuinely high demand (score ≥ 0.7), so a rarely used seat is never cut short just for ranking first. Students choose their own length up to that limit; extra time at the end is limited the same way. Until there are 7 days of real bookings, every seat gets the longest session (see below).
 - **When is the library busy?** The student dashboard shows typical seat use by hour for today or tomorrow, and the quietest upcoming hours.
 - **Find me a seat.** On the floor plans, students say how long they need, when, which floor, and whether they need a socket; the system returns free seats that allow that session length, ranked by rating (unrated counts as 3★) and then by how few people want them, each with a short reason ("Popular and well-rated", "Quiet — available for long sessions").
 - **Seat feedback.** After a session ends the student is asked: 1–5 stars, what they liked (Good lighting, Quiet area, Near resources, Comfortable, Has socket, Good view), and whether they would return. One rating per booking.
@@ -75,9 +75,7 @@ Each student has one conversation with **Reception**: any librarian or administr
 
 Students see **Suggested for you right now** (free seats that are well rated and allow longer sessions, plus the quietest time later today), can colour the floor plan by **rating** or **popularity**, and the focus timer shows details of their current seat.
 
-## Sample week of data
-
-### Before there is real data
+## Before there is real data
 
 Seat values are never made up. Until the library has a week of real bookings:
 

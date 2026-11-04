@@ -5,7 +5,7 @@ run('Panel features: demand, dynamic limits, search, advance booking, feedback',
   const { db, library, call, addStudent, seatId, seatStatus, librarian, tearDown } = await setUp('slsms_test_panel');
   // Open all day so results do not depend on the time the test runs.
   const setHours = (open, close) => Promise.all([
-    db.query("UPDATE system_settings SET setting_value = ? WHERE setting_key = 'library_open'", [open]),
+    db.query("UPDATE system_settings SET setting_value = ? WHERE setting_key IN ('library_open', 'library_open_sunday')", [open]),
     db.query("UPDATE system_settings SET setting_value = ? WHERE setting_key = 'library_close'", [close]),
   ]);
   await setHours('00:00', '23:59');
@@ -204,6 +204,43 @@ run('Panel features: demand, dynamic limits, search, advance booking, feedback',
   r = await call('POST', `/bookings/${extId}/extend`, [ext, 'student'], { minutes: 60 });
   check('extending into a later booking is refused, with the free minutes', r.status === 409 && /up to 40 minutes/.test(r.body.error), r.body.error);
   check('extending within the free time works', (await call('POST', `/bookings/${extId}/extend`, [ext, 'student'], { minutes: 30 })).status === 200);
+
+  // ---------- Opening hours ----------
+  const [[now]] = await db.query('SELECT HOUR(NOW()) AS h');
+  const hourText = (hour) => `${String(hour % 24).padStart(2, '0')}:00`;
+  await setHours(hourText(now.h + 2), hourText(now.h + 3));
+  r = await call('POST', '/bookings', [await addStudent('NIGHT'), 'student'], { seatId: await seatId('GF-140') });
+  check('booking "now" while the library is closed is refused', r.status === 409 && /closed now/.test(r.body.error), r.body.error);
+  await setHours(hourText(now.h), hourText(now.h + 2));
+  r = await call('POST', '/bookings', [await addStudent('LATE'), 'student'], { seatId: await seatId('GF-141') });
+  check('without a chosen length, the session is cut to closing time', r.status === 201 && r.body.booking.requestedMinutes <= 120, r.body.error || r.body.booking.requestedMinutes);
+  await setHours('00:00', '23:59');
+
+  // ---------- Sundays open later ----------
+  const sundayRules = { ...library.bookingRules(await library.settings()), libraryOpen: '07:00', libraryOpenSunday: '13:00', libraryClose: '00:00' };
+  check('Sunday 10:00: the library is still closed', library.minutesUntilClose(sundayRules, '2026-11-08 10:00:00') === 0);
+  check('Sunday 13:00: open until midnight', library.minutesUntilClose(sundayRules, '2026-11-08 13:00:00') === 660);
+  check('Monday 10:00: open as usual', library.minutesUntilClose(sundayRules, '2026-11-09 10:00:00') === 840);
+  check('Saturday 23:30: half an hour left', library.minutesUntilClose(sundayRules, '2026-11-07 23:30:00') === 30);
+  const lateRules = { ...sundayRules, libraryClose: '01:00' };
+  check('closing at 01:00: Sunday 00:30 still belongs to Saturday', library.minutesUntilClose(lateRules, '2026-11-08 00:30:00') === 30);
+  check('closing at 01:00: Monday 00:30 belongs to Sunday', library.minutesUntilClose(lateRules, '2026-11-09 00:30:00') === 30);
+
+  // ---------- Settings are checked before saving ----------
+  const [[adminRow]] = await db.query("SELECT user_id FROM users WHERE role = 'Admin' LIMIT 1");
+  const admin = [adminRow.user_id, 'admin'];
+  check('a badly typed closing time is refused', (await call('PUT', '/admin/settings', admin, { settings: { library_close: '25:00' } })).status === 400);
+  check('an unknown setting is refused', (await call('PUT', '/admin/settings', admin, { settings: { made_up: '1' } })).status === 400);
+  check('a shortest session longer than the longest is refused', (await call('PUT', '/admin/settings', admin, { settings: { session_min_minutes: 300, session_max_minutes: 240 } })).status === 400);
+  r = await call('PUT', '/admin/settings', admin, { settings: { arrival_window_minutes: '20' } });
+  check('a valid setting is saved', r.status === 200 && r.body.settings.arrival_window_minutes === '20', r.body.error);
+
+  // ---------- Profile and sign-in ----------
+  r = await call('PUT', '/auth/profile', [s1, 'student'], { fullName: 'Student One', email: 'someone@gmail.com' });
+  check('the profile cannot switch to a non-MUBAS email', r.status === 400 && /MUBAS/.test(r.body.error), r.body.error);
+  for (let attempt = 0; attempt < 10; attempt += 1) await call('POST', '/auth/login', null, { identifier: 'nobody@mubas.ac.mw', password: 'wrong-password' });
+  r = await call('POST', '/auth/login', null, { identifier: 'nobody@mubas.ac.mw', password: 'wrong-password' });
+  check('after 10 wrong passwords, sign-in waits 15 minutes', r.status === 429, r.body.error);
 
   await tearDown();
 });

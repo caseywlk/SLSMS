@@ -12,9 +12,9 @@ const { removeSampleData } = require('./scripts/remove-sample-data');
 
 const app = express();
 
-// Behind Railway's proxy: use the visitor's real address (needed for the library Wi-Fi check on QR check-in).
+// Behind a host's proxy (Render, Railway): use the visitor's real address (needed for the library Wi-Fi check on QR check-in).
 // Only the one proxy hop in front of the app is trusted, so visitors cannot fake their address. TRUST_PROXY overrides it.
-app.set('trust proxy', process.env.TRUST_PROXY !== undefined ? (Number(process.env.TRUST_PROXY) || false) : (process.env.RAILWAY_ENVIRONMENT ? 1 : false));
+app.set('trust proxy', process.env.TRUST_PROXY ? (Number(process.env.TRUST_PROXY) || false) : (process.env.RENDER || process.env.RAILWAY_ENVIRONMENT ? 1 : false));
 app.use(cors());
 app.use(express.json());
 // Keeps the site out of search results during development. Set ALLOW_SEARCH_INDEXING=true when it is ready to launch.
@@ -53,6 +53,11 @@ async function waitForDatabase(attempts = 10) {
 }
 
 async function startServer() {
+  // Sign-in tokens are signed with JWT_SECRET; without it nobody could sign in safely.
+  if (!process.env.JWT_SECRET) {
+    console.error("JWT_SECRET is not set. Add it to Backend/.env (or the host's environment) and start again.");
+    process.exit(1);
+  }
   try {
     console.log(`Connecting to MySQL at ${process.env.DB_HOST || '(DB_HOST not set)'}:${process.env.DB_PORT || 3306}, database ${process.env.DB_NAME || '(DB_NAME not set)'}`);
     await waitForDatabase();

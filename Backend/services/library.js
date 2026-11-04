@@ -19,6 +19,8 @@ const defaults = {
   session_min_minutes: '60',
   session_max_minutes: '240',
   library_open: '07:00',
+  // Sundays the library opens later (closing time is the same every day).
+  library_open_sunday: '13:00',
   library_close: '22:00',
   allow_weekend_bookings: 'true',
   notifications_enabled: 'true'
@@ -58,6 +60,7 @@ function bookingRules(config) {
     highDemandThreshold: HIGH_DEMAND,
     lowDemandThreshold: LOW_DEMAND,
     libraryOpen: String(config.library_open || '07:00').slice(0, 5),
+    libraryOpenSunday: String(config.library_open_sunday || config.library_open || '07:00').slice(0, 5),
     libraryClose: String(config.library_close || '22:00').slice(0, 5)
   };
 }
@@ -93,7 +96,8 @@ async function validateAdvanceSlot(connection, value, rules) {
   if (![clock.today, clock.tomorrow].includes(slot.date)) throw Object.assign(new Error('You can book for today or tomorrow only.'), { status: 400 });
   if (slot.sql < clock.now) throw Object.assign(new Error('That time has already passed. Choose a later slot.'), { status: 400 });
   const latestStart = minutesToTime(Math.min(closingMinutes(rules) - MIN_BOOKING_MINUTES, 24 * 60 - DURATION_STEP_MINUTES));
-  if (slot.time < rules.libraryOpen || slot.time > latestStart) throw Object.assign(new Error(`Choose a time between ${rules.libraryOpen} and ${latestStart}, while the library is open.`), { status: 400 });
+  const opens = openingTime(rules, slot.date);
+  if (slot.time < opens || slot.time > latestStart) throw Object.assign(new Error(`Choose a time between ${opens} and ${latestStart}${opens !== rules.libraryOpen ? ' (later opening on Sundays)' : ''}, while the library is open.`), { status: 400 });
   return slot.sql;
 }
 
@@ -108,6 +112,25 @@ const closingMinutes = (rules) => {
   const close = timeToMinutes(rules.libraryClose);
   return close <= timeToMinutes(rules.libraryOpen) ? close + 24 * 60 : close;
 };
+// Opening time on a date ("YYYY-MM-DD"): later on Sundays.
+const isSunday = (date) => new Date(`${String(date).slice(0, 10)}T12:00:00Z`).getUTCDay() === 0;
+const openingTime = (rules, date) => (isSunday(date) ? rules.libraryOpenSunday : rules.libraryOpen);
+const previousDate = (date) => new Date(new Date(`${String(date).slice(0, 10)}T12:00:00Z`).getTime() - 864e5).toISOString().slice(0, 10);
+
+// Minutes from a moment ("YYYY-MM-DD HH:MM") until the library closes; 0 when the library is closed then.
+function minutesUntilClose(rules, dateTime) {
+  const [date, time] = String(dateTime).split(/[ T]/);
+  const close = closingMinutes(rules);
+  let at = timeToMinutes(time);
+  let day = date;
+  // Just after midnight still belongs to the previous day when the library closes after midnight.
+  if (close > 24 * 60 && at < close - 24 * 60) {
+    at += 24 * 60;
+    day = previousDate(date);
+  }
+  const open = timeToMinutes(openingTime(rules, day));
+  return at < open || at >= close ? 0 : close - at;
+}
 const minutesToTime = (total) => `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
 
 async function demandProfileReady(connection = db) {
@@ -299,10 +322,12 @@ async function checkInBooking({ bookingId, actorId, source = 'desk', studentId =
     const [[timing]] = await connection.query('SELECT DATE_FORMAT(COALESCE(hold_from, created_at), \'%H:%i\') AS starts_at, COALESCE(hold_from, created_at) > TIMESTAMPADD(MINUTE, ?, NOW()) AS too_early FROM bookings WHERE booking_id = ?', [rules.arrivalWindow, bookingId]);
     if (Number(timing.too_early)) throw statusError(`This booking starts at ${timing.starts_at}. Check-in opens ${rules.arrivalWindow} minutes before.`, 409);
     const how = source === 'qr' ? await checkPresence(connection, rows[0].seat_id, ip, rules) : 'desk';
-    const [[clock]] = await connection.query('SELECT NOW() AS now');
+    const [[clock]] = await connection.query("SELECT DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s') AS now");
     const limit = await sessionLimitFor(connection, rows[0].seat_id, clock.now, rules);
-    const sessionMinutes = Math.min(Number(rows[0].requested_minutes) || limit.minutes, limit.minutes);
-    const [checkedIn] = await connection.query('UPDATE bookings SET status = \'active\', session_start = NOW(), session_limit_minutes = ?, session_end = CASE WHEN NOW() <= TIMESTAMPADD(MINUTE, ?, COALESCE(hold_from, created_at)) THEN TIMESTAMPADD(MINUTE, ?, NOW()) ELSE TIMESTAMPADD(MINUTE, ?, COALESCE(hold_from, created_at)) END WHERE booking_id = ? AND status = \'upcoming\' AND TIMESTAMPADD(MINUTE, ?, COALESCE(hold_from, created_at)) > NOW()', [limit.minutes, rules.arrivalWindow, sessionMinutes, sessionMinutes + rules.arrivalWindow, bookingId, arrivalLimit]);
+    const untilClose = minutesUntilClose(rules, clock.now);
+    if (!untilClose) throw statusError(`The library is closed now (open ${openingTime(rules, clock.now)}–${rules.libraryClose} today).`, 409);
+    const sessionMinutes = Math.min(Number(rows[0].requested_minutes) || limit.minutes, limit.minutes, untilClose);
+    const [checkedIn] = await connection.query('UPDATE bookings SET status = \'active\', session_start = NOW(), session_limit_minutes = ?, session_end = LEAST(TIMESTAMPADD(MINUTE, ?, NOW()), CASE WHEN NOW() <= TIMESTAMPADD(MINUTE, ?, COALESCE(hold_from, created_at)) THEN TIMESTAMPADD(MINUTE, ?, NOW()) ELSE TIMESTAMPADD(MINUTE, ?, COALESCE(hold_from, created_at)) END) WHERE booking_id = ? AND status = \'upcoming\' AND TIMESTAMPADD(MINUTE, ?, COALESCE(hold_from, created_at)) > NOW()', [limit.minutes, untilClose, rules.arrivalWindow, sessionMinutes, sessionMinutes + rules.arrivalWindow, bookingId, arrivalLimit]);
     if (!checkedIn.affectedRows) {
       await connection.query("UPDATE bookings SET status = 'no-show' WHERE booking_id = ?", [bookingId]);
       await syncSeatStatus(connection, rows[0].seat_id);
@@ -539,13 +564,15 @@ async function createImmediateBooking({ studentId, seatId, performedByUserId, so
     const holdFrom = advanceSlot || [now, reserveNext ? active.session_end : now, moving ? current.session_end : now].sort().pop();
     const limit = await sessionLimitFor(connection, seatId, holdFrom, rules);
     // The student's chosen length (default: the seat's limit). It must fit the seat's demand-based limit and closing time.
-    const requested = durationMinutes === null || durationMinutes === undefined || durationMinutes === '' ? limit.minutes : Number(durationMinutes);
+    // Sessions must fit inside opening hours: no booking while the library is closed, none running past closing time.
+    const minutesLeft = minutesUntilClose(rules, holdFrom);
+    if (!minutesLeft) throw Object.assign(new Error(`The library is closed now (open ${openingTime(rules, holdFrom)}–${rules.libraryClose} today). Book a time for when it is open.`), { status: 409 });
+    if (minutesLeft < MIN_BOOKING_MINUTES) throw Object.assign(new Error(`The library closes at ${rules.libraryClose}, so there is not enough time left to book. Choose a time tomorrow.`), { status: 409 });
+    const fitsBeforeClose = minutesLeft - (minutesLeft % DURATION_STEP_MINUTES);
+    const requested = durationMinutes === null || durationMinutes === undefined || durationMinutes === '' ? Math.min(limit.minutes, fitsBeforeClose) : Number(durationMinutes);
     if (!Number.isInteger(requested) || requested < MIN_BOOKING_MINUTES || requested % DURATION_STEP_MINUTES) throw Object.assign(new Error(`Choose a study time of at least ${MIN_BOOKING_MINUTES} minutes, in ${DURATION_STEP_MINUTES}-minute steps.`), { status: 400 });
     if (requested > limit.minutes) throw Object.assign(new Error(`${limit.topPercent && limit.reason !== 'quiet' ? `This seat is in the top ${limit.topPercent}% most wanted at that time, so` : 'At that time'} bookings can be up to ${durationText(limit.minutes)}. Choose a shorter time or a less popular seat.`), { status: 409 });
-    if (durationMinutes !== null && durationMinutes !== undefined && durationMinutes !== '') {
-      const minutesLeft = closingMinutes(rules) - timeToMinutes(String(holdFrom).slice(11, 16));
-      if (requested > minutesLeft) throw Object.assign(new Error(minutesLeft < MIN_BOOKING_MINUTES ? `The library closes at ${rules.libraryClose}, so there is not enough time left to book. Choose a time tomorrow.` : `The library closes at ${rules.libraryClose}. Choose ${durationText(minutesLeft - (minutesLeft % DURATION_STEP_MINUTES))} or less.`), { status: 409 });
-    }
+    if (requested > minutesLeft) throw Object.assign(new Error(`The library closes at ${rules.libraryClose}. Choose ${durationText(fitsBeforeClose)} or less.`), { status: 409 });
     const windowMinutes = requested + rules.arrivalWindow;
     // No two bookings on a seat may overlap: active sessions run session_start..session_end, reservations hold_from..session_end.
     const [conflicts] = await connection.query("SELECT DATE_FORMAT(CASE WHEN status = 'active' THEN session_start ELSE COALESCE(hold_from, created_at) END, '%Y-%m-%d %H:%i') AS starts_at, DATE_FORMAT(session_end, '%H:%i') AS ends_at FROM bookings WHERE seat_id = ? AND status IN ('upcoming', 'active') AND (CASE WHEN status = 'active' THEN session_start ELSE COALESCE(hold_from, created_at) END) < TIMESTAMPADD(MINUTE, ?, ?) AND session_end > ? ORDER BY starts_at LIMIT 1 FOR UPDATE", [seatId, windowMinutes, holdFrom, holdFrom]);
@@ -558,11 +585,11 @@ async function createImmediateBooking({ studentId, seatId, performedByUserId, so
     if (!reserveNext && !advanceSlot) await connection.query("UPDATE seats SET status = 'booked' WHERE seat_id = ?", [seatId]);
     const slotLabel = `${String(holdFrom).slice(0, 10) === String(now).slice(0, 10) ? 'today' : 'tomorrow'} at ${String(holdFrom).slice(11, 16)}`;
     await notify(connection, studentId, result.insertId, 'confirmation', advanceSlot
-      ? `Seat ${seats[0].seat_code} is booked for you ${slotLabel}. Check in at the library desk within ${rules.arrivalWindow} minutes of that time (check-in opens ${rules.arrivalWindow} minutes early). Your session: ${durationText(requested)}.`
+      ? `Seat ${seats[0].seat_code} is booked for you ${slotLabel}. Check in within ${rules.arrivalWindow} minutes of that time by scanning the seat's QR code or at the reception desk (check-in opens ${rules.arrivalWindow} minutes early). Your session: ${durationText(requested)}.`
       : moving
-      ? `Seat ${seats[0].seat_code} is reserved for you from ${String(holdFrom).slice(11, 16)}. When your current session ends, check in at the library desk within ${rules.arrivalWindow} minutes to move.`
+      ? `Seat ${seats[0].seat_code} is reserved for you from ${String(holdFrom).slice(11, 16)}. When your current session ends, scan the new seat's QR code or go to the reception desk within ${rules.arrivalWindow} minutes to move.`
       : reserveNext
-      ? `Seat ${seats[0].seat_code} is reserved for you next. It frees at ${String(holdFrom).slice(11, 16)}; then check in with library staff within ${rules.arrivalWindow} minutes.`
+      ? `Seat ${seats[0].seat_code} is reserved for you next. It frees at ${String(holdFrom).slice(11, 16)}; then check in within ${rules.arrivalWindow} minutes by scanning the seat's QR code or at the reception desk.`
       : `Seat ${seats[0].seat_code} is reserved now. Check in within ${rules.arrivalWindow} minutes by scanning the QR code on the seat or at the reception desk. Your ${durationText(requested)} study session starts when you check in.`);
     await audit(connection, performedByUserId || studentId, source === 'desk' ? 'DESK_BOOKING_CREATED' : 'BOOKING_CREATED', 'bookings', result.insertId, `${seats[0].seat_code}, ${requested} min${advanceSlot ? ` (advance for ${String(holdFrom).slice(0, 16)})` : moving ? ' (moving seats)' : reserveNext ? ' (reserved next)' : ''}`);
     await connection.commit();
@@ -640,4 +667,4 @@ async function maintainBookings() {
   }
 }
 
-module.exports = { awayAllowance, checkInBooking, checkOutBooking, checkPresence, finishSession, notifyStaff, onLibraryNetwork, statusError, CAMERA_STALE_SECONDS, RESTORE_MINUTES, WANTING_SQL, audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, demandProfileReady, maintainBookings, notify, notifyNextInQueue, parseSlot, portalRole, promptFeedback, refreshDemandProfiles, sessionLimitFor, settings, syncSeatStatus, recordDemandSignal, HOURS_SQL, QUEUE_WINDOW_SQL };
+module.exports = { minutesUntilClose, openingTime, awayAllowance, checkInBooking, checkOutBooking, checkPresence, finishSession, notifyStaff, onLibraryNetwork, statusError, CAMERA_STALE_SECONDS, RESTORE_MINUTES, WANTING_SQL, audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, demandProfileReady, maintainBookings, notify, notifyNextInQueue, parseSlot, portalRole, promptFeedback, refreshDemandProfiles, sessionLimitFor, settings, syncSeatStatus, recordDemandSignal, HOURS_SQL, QUEUE_WINDOW_SQL };
