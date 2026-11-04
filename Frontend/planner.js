@@ -166,7 +166,7 @@ function seatInsights(seat) {
     seat.maxSessionMinutes ? `<span class="insight-chip ${{ quiet: "good", popular: "busy", moderate: "medium" }[seatRankTier(seat)] || ""}">${icon("clock")}Up to ${formatMinutes(seat.maxSessionMinutes)}${["popular", "moderate"].includes(seatRankTier(seat)) ? ` · top ${seat.topPercent}% most wanted` : ""}</span>` : "",
     demand ? `<span class="insight-chip ${demand.tone}">${icon("chart")}${demand.text}</span>` : "",
     `<span class="insight-chip ${seat.ratingCount && seat.avgRating >= 4 ? "good" : ""}">${icon("check")}${esc(ratingText(seat))}</span>`,
-    Number(seat.socket) ? `<span class="insight-chip">${icon("monitor")}Power socket</span>` : "",
+    Number(seat.socket) ? `<span class="insight-chip">${icon("monitor")}${seat.type === "computer" ? "Power socket" : `Power socket · confirmed by ${seat.socketVotes} students`}</span>` : "",
     seat.nextHoldAt ? `<span class="insight-chip busy">${icon("calendar")}Booked from ${esc(slotLabel(seat.nextHoldAt.slice(0, 16).replace(" ", "T")))}</span>` : "",
   ].filter(Boolean);
   const summary = seatSummary(seat);

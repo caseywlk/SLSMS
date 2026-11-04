@@ -216,6 +216,22 @@ run('Panel features: demand, dynamic limits, search, advance booking, feedback',
   check('without a chosen length, the session is cut to closing time', r.status === 201 && r.body.booking.requestedMinutes <= 120, r.body.error || r.body.booking.requestedMinutes);
   await setHours('00:00', '23:59');
 
+  // ---------- Sockets confirmed by students ----------
+  const socketSeat = await seatId('FF-300');
+  const rateWithSocket = async (name) => {
+    const student = await addStudent(name);
+    const [booking] = await db.query("INSERT INTO bookings (session_start, session_end, status, created_at, user_id, seat_id) VALUES (NOW() - INTERVAL 3 HOUR, NOW() - INTERVAL 2 HOUR, 'completed', NOW(), ?, ?)", [student, socketSeat]);
+    await db.query("INSERT INTO seat_feedback (booking_id, seat_id, user_id, rating, tags, would_return) VALUES (?, ?, ?, 4, 'Quiet area,Has socket', 1)", [booking.insertId, socketSeat, student]);
+  };
+  const socketSeats = async () => (await call('GET', '/seats?socket=true', [s1, 'student'])).body.seats.map((seat) => seat.code);
+  check('a study seat has no socket until students say so', !(await socketSeats()).includes('FF-300'));
+  await rateWithSocket('SOCK1');
+  check('one student saying "Has socket" is not enough', !(await socketSeats()).includes('FF-300'));
+  await rateWithSocket('SOCK2');
+  const confirmed = (await call('GET', '/seats', [s1, 'student'])).body.seats.find((seat) => seat.code === 'FF-300');
+  check('two students confirm it: the seat has a socket', (await socketSeats()).includes('FF-300') && confirmed.socket === 1 && confirmed.socketVotes === 2, JSON.stringify({ socket: confirmed.socket, votes: confirmed.socketVotes }));
+  check('computer stations always have sockets', (await socketSeats()).length > 1);
+
   // ---------- Sundays open later ----------
   const sundayRules = { ...library.bookingRules(await library.settings()), libraryOpen: '07:00', libraryOpenSunday: '13:00', libraryClose: '00:00' };
   check('Sunday 10:00: the library is still closed', library.minutesUntilClose(sundayRules, '2026-11-08 10:00:00') === 0);

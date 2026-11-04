@@ -4,7 +4,10 @@ const { verifyToken } = require('../middleware/auth');
 const { SURVEY_BUSY_HOURS, bookingRules, demandProfileReady, parseSlot, recordDemandSignal, settings } = require('../services/library');
 const router = express.Router();
 
-const seatFields = "s.seat_id AS id, s.seat_code AS code, s.section, s.floor, s.has_socket AS socket, s.seat_type AS type, s.layout_zone AS zone, s.layout_style AS layoutStyle, s.layout_row AS layoutRow, s.layout_side AS layoutSide, s.layout_position AS layoutPosition, s.status, COALESCE(b.status, n.status) AS bookingStatus, COALESCE(b.created_at, n.created_at) AS bookingCreatedAt, CASE WHEN b.booking_id IS NULL THEN COALESCE(n.hold_from, n.created_at) END AS bookingHoldFrom, COALESCE(b.session_start, n.session_start) AS sessionStart, COALESCE(b.session_end, n.session_end) AS sessionEnd, (b.booking_id IS NOT NULL AND n.booking_id IS NOT NULL) AS hasNextBooking";
+// Nobody has a list of which seats have power sockets: computer stations do, and any other seat counts once this many
+// students have tagged "Has socket" when rating it.
+const SOCKET_CONFIRMATIONS = 2;
+const seatFields = `s.seat_id AS id, s.seat_code AS code, s.section, s.floor, (s.has_socket = 1 OR COALESCE(fb.socketVotes, 0) >= ${SOCKET_CONFIRMATIONS}) AS socket, COALESCE(fb.socketVotes, 0) AS socketVotes, s.seat_type AS type, s.layout_zone AS zone, s.layout_style AS layoutStyle, s.layout_row AS layoutRow, s.layout_side AS layoutSide, s.layout_position AS layoutPosition, s.status, COALESCE(b.status, n.status) AS bookingStatus, COALESCE(b.created_at, n.created_at) AS bookingCreatedAt, CASE WHEN b.booking_id IS NULL THEN COALESCE(n.hold_from, n.created_at) END AS bookingHoldFrom, COALESCE(b.session_start, n.session_start) AS sessionStart, COALESCE(b.session_end, n.session_end) AS sessionEnd, (b.booking_id IS NOT NULL AND n.booking_id IS NOT NULL) AS hasNextBooking`;
 // The current session, plus a reservation that starts within the almost-free window (reserve next, or an advance booking about to begin).
 const seatJoins = "LEFT JOIN bookings b ON b.seat_id = s.seat_id AND b.status = 'active' LEFT JOIN bookings n ON n.seat_id = s.seat_id AND n.status = 'upcoming' AND COALESCE(n.hold_from, n.created_at) <= TIMESTAMPADD(MINUTE, ?, NOW())";
 // Demand at the requested time, seat ratings, the next later reservation, and whether a session of the requested length fits.
@@ -18,7 +21,7 @@ const insightFields = `p.demand_score AS demandScore, p.sentiment_score AS senti
       AND (CASE WHEN c.status = 'active' THEN c.session_start ELSE COALESCE(c.hold_from, c.created_at) END) < TIMESTAMPADD(MINUTE, ?, COALESCE(?, NOW()))
       AND c.session_end > COALESCE(?, NOW()))) AS availableForSlot`;
 const insightJoins = `LEFT JOIN seat_demand_profile p ON p.seat_id = s.seat_id AND p.day_of_week = DAYOFWEEK(COALESCE(?, NOW())) - 1 AND p.hour_of_day = HOUR(COALESCE(?, NOW()))
-  LEFT JOIN (SELECT seat_id, ROUND(AVG(rating), 1) AS avgRating, COUNT(*) AS ratingCount, ROUND(AVG(would_return), 2) AS returnRate FROM seat_feedback GROUP BY seat_id) fb ON fb.seat_id = s.seat_id`;
+  LEFT JOIN (SELECT seat_id, ROUND(AVG(rating), 1) AS avgRating, COUNT(*) AS ratingCount, ROUND(AVG(would_return), 2) AS returnRate, SUM(FIND_IN_SET('Has socket', tags) > 0) AS socketVotes FROM seat_feedback GROUP BY seat_id) fb ON fb.seat_id = s.seat_id`;
 
 // Staff only: who holds each seat, so the dashboard can open the reception desk with that student ready.
 const staffFields = ', ub.user_id AS bookingStudentId, ub.full_name AS bookingStudentName, ub.student_id AS bookingStudentReg, ub.email AS bookingStudentEmail';
@@ -37,6 +40,8 @@ const formatSeat = (seat) => ({
   maxSessionMinutes: toNumber(seat.maxSessionMinutes),
   avgRating: toNumber(seat.avgRating),
   ratingCount: Number(seat.ratingCount || 0),
+  socket: Number(seat.socket) ? 1 : 0,
+  socketVotes: Number(seat.socketVotes || 0),
   returnRate: toNumber(seat.returnRate),
   availableForSlot: Boolean(Number(seat.availableForSlot)),
 });
@@ -54,7 +59,7 @@ router.get('/', verifyToken, async (req, res, next) => {
     const values = [ready ? 1 : 0, rules.sessionMax, rules.sessionMax, rules.sessionWarning, at, duration + rules.arrivalWindow, at, at, rules.sessionWarning, at, at];
     if (req.query.floor) { filters.push('s.floor = ?'); values.push(Number(req.query.floor)); }
     if (req.query.section) { filters.push('s.section = ?'); values.push(req.query.section); }
-    if (req.query.socket === 'true') filters.push('s.has_socket = 1');
+    if (req.query.socket === 'true') filters.push(`(s.has_socket = 1 OR COALESCE(fb.socketVotes, 0) >= ${SOCKET_CONFIRMATIONS})`);
     const havings = [];
     if (req.query.available === 'true') havings.push('availableForSlot = 1');
     // Only seats whose fair share at that time allows a session of the requested length.
