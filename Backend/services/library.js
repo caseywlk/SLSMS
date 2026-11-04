@@ -12,7 +12,6 @@ const defaults = {
   away_minutes_quiet: '20',
   away_minutes_some: '15',
   away_minutes_busy: '10',
-  library_networks: '',
   session_min_minutes: '60',
   session_max_minutes: '240',
   library_open: '07:00',
@@ -52,8 +51,6 @@ function bookingRules(config) {
     awayQuiet: minutes(config.away_minutes_quiet, 20),
     awaySome: minutes(config.away_minutes_some, 15),
     awayBusy: minutes(config.away_minutes_busy, 10),
-    // Networks (IP prefixes or CIDR ranges) a phone must be on to check in by QR at a seat without a camera. Empty: any network.
-    libraryNetworks: String(config.library_networks || '').trim(),
     // Popularity-ranked session limits: most wanted seats get sessionMin, least wanted sessionMax.
     sessionMin: minutes(config.session_min_minutes, 60),
     sessionMax: minutes(config.session_max_minutes, 240),
@@ -277,39 +274,23 @@ function awayAllowance(wanting, rules) {
   return people >= 3 ? rules.awayBusy : people >= 1 ? rules.awaySome : rules.awayQuiet;
 }
 
-// True when the address is inside one of the configured library networks ("10.12.", "192.168.1.0/24", "41.70.5.9").
-function onLibraryNetwork(ip, networks) {
-  const ranges = String(networks || '').split(/[\s,;]+/).filter(Boolean);
-  if (!ranges.length) return true;
-  const address = String(ip || '').replace(/^::ffff:/, '');
-  const toNumber = (value) => value.split('.').reduce((total, part) => total * 256 + Number(part), 0);
-  return ranges.some((range) => {
-    if (range.includes('/')) {
-      const [base, bits] = range.split('/');
-      if (!/^\d+\.\d+\.\d+\.\d+$/.test(address) || !/^\d+\.\d+\.\d+\.\d+$/.test(base)) return false;
-      const mask = Number(bits) === 0 ? 0 : (0xffffffff << (32 - Number(bits))) >>> 0;
-      return ((toNumber(address) & mask) >>> 0) === ((toNumber(base) & mask) >>> 0);
-    }
-    return address === range || (range.endsWith('.') || range.endsWith(':') ? address.startsWith(range) : false);
-  });
-}
-
-// Checks that a student scanning a seat's QR code is really at the seat: the camera must see someone there,
-// or, for seats no camera covers, the phone must be on the library network.
-async function checkPresence(connection, seatId, ip, rules, { needCamera = true } = {}) {
+// Self check-in (QR scan or typed seat code) needs the seat camera to see someone at the seat right now.
+// No working camera at the seat means no self check-in: the student goes to the reception desk, so nobody checks in from elsewhere.
+const NO_CAMERA_MESSAGE = 'The camera at this seat is not working right now, so you cannot check in from your phone. Please check in at the reception desk.';
+async function checkPresence(connection, seatId, { allowWithoutCamera = false } = {}) {
   const [[camera]] = await connection.query('SELECT is_occupied, TIMESTAMPDIFF(SECOND, last_seen, NOW()) AS age FROM camera_seat_state WHERE seat_id = ?', [seatId]);
-  if (needCamera && camera && Number(camera.age) <= CAMERA_STALE_SECONDS) {
-    if (!Number(camera.is_occupied)) throw Object.assign(new Error('The camera at this seat cannot see anyone yet. Sit down at the seat and scan again.'), { status: 409 });
-    return 'camera';
+  if (!camera || Number(camera.age) > CAMERA_STALE_SECONDS) {
+    if (allowWithoutCamera) return 'no camera';
+    throw Object.assign(new Error(NO_CAMERA_MESSAGE), { status: 409 });
   }
-  if (!onLibraryNetwork(ip, rules.libraryNetworks)) throw Object.assign(new Error('Connect your phone to the library Wi-Fi and scan again, or check in at the reception desk.'), { status: 403 });
-  return rules.libraryNetworks ? 'network' : 'open';
+  if (!Number(camera.is_occupied)) throw Object.assign(new Error('The camera at this seat cannot see anyone. Sit down at the seat and try again — you can only check in while you are at the seat.'), { status: 409 });
+  return 'camera';
 }
 
 const statusError = (message, status) => Object.assign(new Error(message), { status });
 
 // Starts a reserved session (reception desk or the student's QR scan). Manages its own transaction.
-async function checkInBooking({ bookingId, actorId, source = 'desk', studentId = null, ip = null }) {
+async function checkInBooking({ bookingId, actorId, source = 'desk', studentId = null }) {
   const rules = bookingRules(await settings());
   const arrivalLimit = rules.arrivalWindow + rules.releaseWarning;
   const connection = await db.getConnection();
@@ -322,7 +303,7 @@ async function checkInBooking({ bookingId, actorId, source = 'desk', studentId =
     if (inUse.length) throw statusError(`${rows[0].seat_code} is still in use until ${String(inUse[0].session_end).slice(11, 16)}. ${source === 'qr' ? 'Wait until the current student leaves, then scan again.' : 'Check out the current student first.'}`, 409);
     const [[timing]] = await connection.query('SELECT DATE_FORMAT(COALESCE(hold_from, created_at), \'%H:%i\') AS starts_at, COALESCE(hold_from, created_at) > TIMESTAMPADD(MINUTE, ?, NOW()) AS too_early FROM bookings WHERE booking_id = ?', [rules.arrivalWindow, bookingId]);
     if (Number(timing.too_early)) throw statusError(`This booking starts at ${timing.starts_at}. Check-in opens ${rules.arrivalWindow} minutes before.`, 409);
-    const how = source === 'qr' ? await checkPresence(connection, rows[0].seat_id, ip, rules) : 'desk';
+    const how = source === 'qr' ? await checkPresence(connection, rows[0].seat_id) : 'desk';
     const [[clock]] = await connection.query("SELECT DATE_FORMAT(NOW(), '%Y-%m-%d %H:%i:%s') AS now");
     const limit = await sessionLimitFor(connection, rows[0].seat_id, clock.now, rules);
     const untilClose = minutesUntilClose(rules, clock.now);
@@ -520,8 +501,8 @@ async function bootstrapDatabase() {
   await db.query('CREATE TABLE IF NOT EXISTS seat_feedback (feedback_id INT PRIMARY KEY AUTO_INCREMENT, booking_id INT NOT NULL UNIQUE, seat_id INT NOT NULL, user_id INT NOT NULL, rating TINYINT NOT NULL, tags VARCHAR(255), would_return BOOLEAN NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (booking_id) REFERENCES bookings(booking_id), FOREIGN KEY (seat_id) REFERENCES seats(seat_id))');
   // Cameras used to mark unbooked seats occupied; seat status now comes from bookings only, so undo any leftovers.
   await db.query("UPDATE seats s SET s.status = 'available' WHERE s.status IN ('occupied', 'almostfree', 'booked') AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.seat_id = s.seat_id AND b.status IN ('upcoming', 'active'))");
-  // The survey hours used to be an editable setting; they are now fixed (SURVEY_BUSY_HOURS).
-  await db.query("DELETE FROM system_settings WHERE setting_key = 'survey_busy_hours'");
+  // Settings that no longer exist: survey hours (now fixed, SURVEY_BUSY_HOURS) and library Wi-Fi (self check-in now needs the seat camera).
+  await db.query("DELETE FROM system_settings WHERE setting_key IN ('survey_busy_hours', 'library_networks')");
   for (const [key, value] of Object.entries(defaults)) await db.query('INSERT IGNORE INTO system_settings (setting_key, setting_value) VALUES (?, ?)', [key, value]);
   await syncFloorPlanSeats();
   // Hosted databases must supply their own starting passwords; the demo defaults only apply to a local database.
@@ -670,4 +651,4 @@ async function maintainBookings() {
   }
 }
 
-module.exports = { SURVEY_BUSY_HOURS, minutesUntilClose, openingTime, awayAllowance, checkInBooking, checkOutBooking, checkPresence, finishSession, notifyStaff, onLibraryNetwork, statusError, CAMERA_STALE_SECONDS, RESTORE_MINUTES, WANTING_SQL, audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, demandProfileReady, maintainBookings, notify, notifyNextInQueue, parseSlot, portalRole, promptFeedback, refreshDemandProfiles, sessionLimitFor, settings, syncSeatStatus, recordDemandSignal, HOURS_SQL, QUEUE_WINDOW_SQL };
+module.exports = { SURVEY_BUSY_HOURS, minutesUntilClose, openingTime, awayAllowance, checkInBooking, checkOutBooking, checkPresence, finishSession, notifyStaff, statusError, CAMERA_STALE_SECONDS, RESTORE_MINUTES, WANTING_SQL, audit, bookingRules, bootstrapDatabase, createImmediateBooking, defaults, demandProfileReady, maintainBookings, notify, notifyNextInQueue, parseSlot, portalRole, promptFeedback, refreshDemandProfiles, sessionLimitFor, settings, syncSeatStatus, recordDemandSignal, HOURS_SQL, QUEUE_WINDOW_SQL };

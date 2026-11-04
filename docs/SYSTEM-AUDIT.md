@@ -9,7 +9,7 @@ The system is **ready for a pilot with real users**: the 7 students and 2 librar
 - 174 automated checks pass across 5 test suites.
 - Every page loads without errors for all three roles.
 - The audit found **11 problems**, and all of them are fixed (section 4).
-- **4 decisions** are left for you (section 5). The most important is the session length: the report says 2 hours, the system currently gives up to 4.
+- **3 decisions** are left for you (section 5). The most important is the session length: the report says 2 hours, the system currently gives up to 4.
 
 ## 2. How it was checked
 1. **Code review.** I read every backend file (API routes, booking engine, sign-in, camera, messages, reports) and the main frontend logic.
@@ -61,6 +61,11 @@ The system is **ready for a pilot with real users**: the 7 students and 2 librar
 
 Added after the audit: **Sunday hours**. The library opens at 13:00 on Sundays (a setting); Sunday bookings, check-ins and the busy-times chart follow it.
 
+Changed after the audit (your decisions):
+- **Self check-in needs the seat camera.** A QR scan or typed seat code only checks in while the camera sees someone at the seat. With no working camera (none, or not reporting for 3 minutes), the student must check in at reception. The library Wi-Fi fallback and its setting were removed.
+- **No saved photos.** Scanning is live only; a typed seat code is allowed for broken phone cameras, since the seat camera still has to confirm the student.
+- **Survey numbers** are fixed in the code, not a setting.
+
 Also tidied:
 - The server refuses to start without `JWT_SECRET`.
 - Render's proxy is detected automatically.
@@ -77,23 +82,22 @@ The limit is a setting, so no code change is needed either way:
 - **To match the report:** Settings → *Longest session* = 120. Every seat then allows 2 h, and popular seats can go down to the shortest session.
 - **To keep 4 h:** update Chapters 1, 2 and 5 to describe the popularity-based limits instead. They are arguably stronger: fair turnover where demand is high, long sessions where it is not.
 
-### 5.2 Library Wi-Fi networks
-This setting is empty, so QR check-in at seats **without a camera** works from any network. A student could "check in" from outside. Before launch, ask ICT for the library Wi-Fi address range and enter it in Settings → *Library Wi-Fi networks*.
-
-### 5.3 Two unused settings
+### 5.2 Two unused settings
 `allow_weekend_bookings` and `notifications_enabled` exist in the database but nothing reads them. Weekend booking is always allowed, and notifications are always on. Either leave them as they are, or ask and I'll add a weekend switch.
 
-### 5.4 Not in the system (acceptable for a prototype, mention as future work)
+### 5.3 Not in the system (acceptable for a prototype, mention as future work)
 - **Group discussion room and research areas:** Chapter 1 mentions them, but only cubicles and computer stations can be booked.
 - **No "forgot password" email:** an admin resets the password and tells the student.
 - **No native phone app:** this matches the scope ("future enhancement").
 - **Single server process:** the wrong-password counter resets when the server restarts. That is fine for one library.
+- **The camera sees a person, not who it is:** a friend sitting at the seat would let someone else check in. Face recognition is possible future work, but raises privacy concerns.
+- **Belongings left behind** when a session ends automatically: waiting for the library's policy (collect at the desk, or "leave at your own risk").
 
 ## 6. Before going live (checklist)
 1. **Database.** Create the hosted database (Aiven free MySQL). Put its details in Render's environment variables (`render.yaml` lists them).
 2. **Staff passwords.** Set `ADMIN_PASSWORD` and `LIBRARIAN_PASSWORD` on the host, then change both after the first sign-in.
 3. **Decide 5.1.** Set *Longest session* accordingly.
-4. **Library Wi-Fi.** Enter the network range (5.2).
+4. **Cameras.** Every seat students should self check-in at needs a camera station covering it; other seats use reception.
 5. **Print the QR codes.** Use Seat QR codes in the admin menu, and stick each code on its seat.
 6. **Keep the server awake.** Render's free plan sleeps after 15 minutes idle. Set an UptimeRobot check on `/api` every 5 minutes.
 7. **Search engines.** Keep `ALLOW_SEARCH_INDEXING` off during the pilot.

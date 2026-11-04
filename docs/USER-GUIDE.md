@@ -27,7 +27,7 @@ Rules to know:
 
 ### 3. Check in when you arrive
 You have **15 minutes** from your booking time to check in (check-in opens 15 minutes early). Either:
-- **Scan the QR code on your seat.** Use **Scan seat QR** in the app, or your phone's camera app. You must actually be at the seat: the seat camera must see you, or, for seats without a camera, your phone must be on the library Wi-Fi.
+- **Scan the QR code on your seat.** Sit down first, then use **Scan seat QR** in the app or your phone's camera app. If your phone's camera is broken, type the seat code instead. Either way, check-in only works while the seat camera sees you at the seat. If the seat's camera is not working, check in at reception.
 - **Or go to the reception desk.**
 
 If you have not checked in after 15 minutes you get a warning. After another 5 minutes the seat is released for someone else.
@@ -70,7 +70,6 @@ Administrators can do everything a librarian can, plus:
   - Shortest and longest sessions.
   - "Almost free" and add-time windows.
   - Away-from-seat limits.
-  - **Library Wi-Fi networks** for QR check-in. Set this before launch, otherwise QR check-in at seats without a camera works from any network.
   - Opening hours, including the later Sunday opening (13:00).
 
 **First sign-in:** change the starting admin and librarian passwords straight away in **My profile**.

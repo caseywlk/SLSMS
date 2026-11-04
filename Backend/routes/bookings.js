@@ -95,6 +95,9 @@ async function scanState(studentId, seatCode) {
     WHERE b.user_id = ? AND b.seat_id = ? AND b.status IN ('upcoming', 'active') ORDER BY b.status = 'active' DESC LIMIT 1`, [rules.arrivalWindow, studentId, seat.seat_id]);
   const seatInfo = { id: seat.seat_id, code: seat.seat_code, floor: seat.floor, zone: seat.layout_zone };
   if (!booking) {
+    // Scanned the wrong seat: point the student to the seat they actually booked.
+    const [[own]] = await db.query("SELECT s.seat_code, s.floor FROM bookings b JOIN seats s ON s.seat_id = b.seat_id WHERE b.user_id = ? AND b.status IN ('upcoming', 'active') ORDER BY b.status = 'active' DESC LIMIT 1", [studentId]);
+    if (own) return { seat: seatInfo, booking: null, actions: [], takenBy: null, message: `This is not your seat. Your booking is for ${own.seat_code} (${Number(own.floor) === 2 ? 'First Floor' : 'Ground Floor'}) — go to that seat and scan its code.` };
     if (seat.status === 'out_of_service') return { seat: seatInfo, booking: null, actions: [], takenBy: null, message: `${seat.seat_code} is out of service at the moment. Please choose another seat.` };
     // Someone else holds this seat: say who (a student or a lecturer/staff member, never their name) and until when.
     const [[other]] = await db.query(`SELECT b.status, u.role, DATE_FORMAT(b.session_end, '%H:%i') AS ends_at, DATE_FORMAT(COALESCE(b.hold_from, b.created_at), '%H:%i') AS starts_at
@@ -110,7 +113,9 @@ async function scanState(studentId, seatCode) {
   }
   if (booking.status === 'upcoming') {
     const ready = Boolean(Number(booking.can_check_in));
-    return { seat: seatInfo, booking: format(booking), actions: ready ? ['checkin'] : [], message: ready ? `Your reservation for ${seat.seat_code} is ready. Check in to start your session.` : `Your booking for ${seat.seat_code} starts at ${String(booking.hold_from || booking.created_at).slice(11, 16)}. Check-in opens ${rules.arrivalWindow} minutes before.` };
+    const cameraWorking = booking.camera_age !== null && Number(booking.camera_age) <= CAMERA_STALE_SECONDS;
+    if (ready && !cameraWorking) return { seat: seatInfo, booking: format(booking), actions: [], message: `The camera at ${seat.seat_code} is not working right now, so you cannot check in from your phone. Please check in at the reception desk.` };
+    return { seat: seatInfo, booking: format(booking), actions: ready ? ['checkin'] : [], message: ready ? `Your reservation for ${seat.seat_code} is ready. Sit down at the seat, then check in — the seat camera confirms you are there.` : `Your booking for ${seat.seat_code} starts at ${String(booking.hold_from || booking.created_at).slice(11, 16)}. Check-in opens ${rules.arrivalWindow} minutes before.` };
   }
   const watched = booking.camera_age !== null && Number(booking.camera_age) <= CAMERA_STALE_SECONDS;
   const away = watched && !Number(booking.camera_occupied) ? { minutes: Math.floor(Number(booking.seconds_away) / 60), allowance: awayAllowance(booking.wanting, rules) } : null;
@@ -127,16 +132,15 @@ router.post('/scan/:seatCode', verifyToken, requireRole('student'), async (req, 
     const action = String(req.body.action || '');
     if (!state.booking || !state.actions.includes(action)) throw statusError(state.message, 409);
     if (action === 'checkin') {
-      const result = await checkInBooking({ bookingId: state.booking.id, actorId: req.user.userId, source: 'qr', studentId: req.user.userId, ip: req.ip });
+      const result = await checkInBooking({ bookingId: state.booking.id, actorId: req.user.userId, source: 'qr', studentId: req.user.userId });
       return res.json({ message: `Checked in at ${result.seatCode} for ${result.sessionMinutes} minutes. Enjoy your study session.`, ...result });
     }
     if (action === 'checkout') {
       await checkOutBooking({ bookingId: state.booking.id, actorId: req.user.userId, source: 'qr', studentId: req.user.userId });
       return res.json({ message: `Checked out of ${state.seat.code}. Thank you — the seat is free for the next student.` });
     }
-    // "I'm back": the phone must be on the library network (if one is set), then the away clock restarts.
-    const rules = bookingRules(await settings());
-    await checkPresence(db, state.seat.id, req.ip, rules, { needCamera: false });
+    // "I'm back": the camera must see the student at the seat (with no working camera there is no away clock to reset).
+    await checkPresence(db, state.seat.id, { allowWithoutCamera: true });
     await db.query('UPDATE bookings SET away_reset_at = NOW(), away_warned_for = NULL WHERE booking_id = ? AND status = \'active\'', [state.booking.id]);
     await audit(db, req.user.userId, 'QR_BACK', 'bookings', state.booking.id, state.seat.code);
     res.json({ message: `Welcome back to ${state.seat.code}. Your away timer has been reset.` });

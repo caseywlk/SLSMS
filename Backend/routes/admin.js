@@ -276,7 +276,6 @@ function checkSetting(key, value) {
     return text;
   }
   if (['allow_weekend_bookings', 'notifications_enabled'].includes(key)) return text === 'true' ? 'true' : 'false';
-  if (key === 'library_networks') return text.slice(0, 255);
   const number = Number(text);
   if (!Number.isInteger(number) || number < 1 || number > 600) throw userError(`${key.replace(/_/g, ' ')} must be a whole number of minutes from 1 to 600.`);
   return String(number);

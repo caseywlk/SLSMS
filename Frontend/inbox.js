@@ -132,7 +132,7 @@ async function handlePendingScan() {
   return true;
 }
 
-// Shows what the student can do at a seat (from a scan, a photo, or a typed seat code).
+// Shows what the student can do at a seat (from a live scan, the phone's camera app, or a typed seat code).
 async function openSeatScan(rawCode) {
   stopSeatScanner();
   const code = String(rawCode || "").trim().toUpperCase();
@@ -187,12 +187,12 @@ async function startSeatScanner() {
     scanner.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
   } catch (error) {
     scanner.error = error.name === "NotAllowedError"
-      ? "Camera permission was blocked. Allow the camera for this site, or use Take a photo below."
+      ? "Camera permission was blocked. Allow the camera for this site, or type the seat code below."
       : error.name === "NoCameraAccess"
-        ? "This browser cannot open the camera live on this address. Use Take a photo below, or type the seat code."
+        ? "This browser cannot open the camera. Type the seat code below instead."
         : error.name === "NotFoundError"
           ? "No camera was found on this device. Type the seat code below instead."
-          : error.message || "Could not open the camera. Use Take a photo below, or type the seat code.";
+          : error.message || "Could not open the camera. Type the seat code below instead.";
   } finally {
     scanner.starting = false;
   }
@@ -244,26 +244,9 @@ async function scanFrame() {
   scanner.timer = setTimeout(scanFrame, 250);
 }
 
-// Works on any address, including where the browser refuses a live camera: the phone's camera app takes the picture.
-async function scanPhoto(file) {
-  if (!file) return;
-  try {
-    await loadQrDecoder();
-    const bitmap = await createImageBitmap(file);
-    const text = decodeImage(bitmap, bitmap.width, bitmap.height);
-    bitmap.close();
-    const code = text && seatCodeFromQr(text);
-    if (!code) throw new Error(text ? "That QR code is not a library seat code." : "No QR code found in that photo. Hold the phone closer and try again.");
-    await openSeatScan(code);
-    render();
-  } catch (error) {
-    toast(error.message, "info");
-  }
-}
-
 function scannerPage() {
   const live = Boolean(scanner.stream);
-  return `${header("Seat QR code", "Scan the code on your seat", "Check in when you arrive, say you are back after stepping away, or check out when you leave.")}<section class="panel scan-panel">${live ? `<div class="scan-viewfinder"><video id="scan-video" autoplay muted playsinline></video><span class="scan-frame"></span></div><p class="scan-message" id="scan-hint">Point the camera at the QR code on your seat.</p><button class="secondary-button" data-action="scan-again">${icon("x")}Stop camera</button>` : `<div class="scan-icon">${icon("qr")}</div>${scanner.error ? note("alert", "Camera not available", `<p>${esc(scanner.error)}</p>`, "warning") : ""}<div class="scan-actions"><button class="primary-button gold large" data-action="scan-start" ${scanner.starting ? "disabled" : ""}>${icon("camera")}${scanner.starting ? "Opening the camera…" : "Open camera to scan"}</button><label class="secondary-button large scan-photo">${icon("camera")}Take a photo of the code<input id="scan-photo" type="file" accept="image/*" capture="environment" hidden /></label></div>`}<form id="scan-code-form" class="scan-code-form"><label>Or type the seat code<input name="code" required maxlength="16" autocomplete="off" placeholder="e.g. GF-012" /></label><button class="secondary-button" type="submit">Open seat</button></form><p class="muted-text small-print">To keep check-in fair, the seat camera must see you at the seat — or, where there is no camera, your phone must be on the library Wi-Fi. You can always check in at the reception desk instead.</p></section>`;
+  return `${header("Seat QR code", "Scan the code on your seat", "Check in when you arrive, say you are back after stepping away, or check out when you leave.")}<section class="panel scan-panel">${live ? `<div class="scan-viewfinder"><video id="scan-video" autoplay muted playsinline></video><span class="scan-frame"></span></div><p class="scan-message" id="scan-hint">Point the camera at the QR code on your seat.</p><button class="secondary-button" data-action="scan-again">${icon("x")}Stop camera</button>` : `<div class="scan-icon">${icon("qr")}</div>${scanner.error ? note("alert", "Camera not available", `<p>${esc(scanner.error)}</p>`, "warning") : ""}<div class="scan-actions"><button class="primary-button gold large" data-action="scan-start" ${scanner.starting ? "disabled" : ""}>${icon("camera")}${scanner.starting ? "Opening the camera…" : "Open camera to scan"}</button></div>`}<form id="scan-code-form" class="scan-code-form"><label>Camera not working? Type the seat code<input name="code" required maxlength="16" autocomplete="off" placeholder="e.g. GF-012" /></label><button class="secondary-button" type="submit">Open seat</button></form><p class="muted-text small-print">Sit down at your seat first: check-in only works while the seat camera sees you there. If the seat's camera is not working, check in at the reception desk.</p></section>`;
 }
 
 const SCAN_BUTTONS = {
@@ -281,7 +264,7 @@ function scanPage() {
       ? "<p>Loading…</p>"
       : `${data.takenBy ? `<div class="scan-taken">${icon(data.takenBy.who === "student" ? "user" : "users")}<strong>Booked by ${data.takenBy.who === "student" ? "another student" : "a lecturer"}</strong><span>${data.takenBy.status === "active" ? `In use until ${esc(data.takenBy.endsAt)}` : `Reserved from ${esc(data.takenBy.startsAt)}`}</span></div>` : ""}<p class="scan-message">${esc(data.message)}</p>${data.away ? `<div class="note warning">${icon("clock")}<div><strong>Away for ${data.away.minutes} min</strong>Allowed right now: ${data.away.allowance} min (shorter when other students are waiting for this seat).</div></div>` : ""}<div class="scan-actions">${data.actions.map((action) => `<button class="${SCAN_BUTTONS[action][0]}" data-action="scan-do" data-scan="${action}">${icon(SCAN_BUTTONS[action][1])}${SCAN_BUTTONS[action][2]}</button>`).join("")}${data.actions.length ? "" : `<button class="primary-button" data-view="seats">${icon("map")}Open floor plans</button>`}<button class="text-button" data-action="scan-again">Scan another seat</button></div>`;
   const seat = data?.seat;
-  return `${header("Seat QR code", seat ? `Seat ${esc(seat.code)}` : `Seat ${esc(scan.code || "")}`, seat ? `${floorLabel(seat.floor)}${seat.zone ? ` · ${esc(seat.zone)}` : ""}` : "Scanned at the seat.")}<section class="panel scan-panel"><div class="scan-icon">${icon("qr")}</div>${body}<p class="muted-text small-print">To keep check-in fair, the seat camera must see you at the seat — or, where there is no camera, your phone must be on the library Wi-Fi. You can always check in at the reception desk instead.</p></section>`;
+  return `${header("Seat QR code", seat ? `Seat ${esc(seat.code)}` : `Seat ${esc(scan.code || "")}`, seat ? `${floorLabel(seat.floor)}${seat.zone ? ` · ${esc(seat.zone)}` : ""}` : "Scanned at the seat.")}<section class="panel scan-panel"><div class="scan-icon">${icon("qr")}</div>${body}<p class="muted-text small-print">To keep check-in fair, the seat camera must see you sitting at the seat. If the seat’s camera is not working, check in at the reception desk.</p></section>`;
 }
 
 async function doScan(action) {

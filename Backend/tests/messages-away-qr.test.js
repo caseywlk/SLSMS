@@ -66,9 +66,11 @@ run('Messages, away from seat, QR check-in, reports', async (check) => {
   check('scanning without a booking explains what to do', r.status === 200 && r.body.actions.length === 0 && /do not have a booking/.test(r.body.message));
   r = await call('POST', '/bookings', [d, 'student'], { seatId: await seatId('GF-060') });
   const idD = r.body.booking.id;
+  r = await call('GET', '/bookings/scan/GF-061', [d, 'student']);
+  check('scanning the wrong seat points to the booked seat', r.body.actions.length === 0 && /not your seat.*GF-060/.test(r.body.message), r.body.message);
+  await camera('GF-060', false, 1);
   r = await call('GET', '/bookings/scan/gf-060', [d, 'student']);
   check('scanning a reserved seat offers check-in', r.body.actions.includes('checkin'));
-  await camera('GF-060', false, 1);
   r = await call('POST', '/bookings/scan/GF-060', [d, 'student'], { action: 'checkin' });
   check('check-in is refused when the camera sees nobody at the seat', r.status === 409 && /cannot see anyone/.test(r.body.error), r.body.error);
   await camera('GF-060', true, 0);
@@ -82,19 +84,22 @@ run('Messages, away from seat, QR check-in, reports', async (check) => {
   const e = await addStudent('WIFI');
   r = await call('POST', '/bookings', [e, 'student'], { seatId: await seatId('GF-070') });
   const idE = r.body.booking.id;
-  await db.query("UPDATE system_settings SET setting_value = '10.99.0.0/16' WHERE setting_key = 'library_networks'");
+  r = await call('GET', '/bookings/scan/GF-070', [e, 'student']);
+  check('a seat without a camera says to use reception before check-in', r.body.actions.length === 0 && /reception desk/.test(r.body.message), r.body.message);
   r = await call('POST', '/bookings/scan/GF-070', [e, 'student'], { action: 'checkin' });
-  check('a seat without a camera needs the library network', r.status === 403 && /Wi-Fi/.test(r.body.error), r.body.error);
-  await db.query("UPDATE system_settings SET setting_value = '10.99.0.0/16, 127.0.0.1, ::1' WHERE setting_key = 'library_networks'");
+  check('a seat without a camera refuses self check-in', r.status === 409 && (await statusOf(idE)) === 'upcoming', r.body.error);
+  await camera('GF-070', true, 0);
+  await db.query('UPDATE camera_seat_state SET last_seen = NOW() - INTERVAL 10 MINUTE WHERE seat_id = ?', [await seatId('GF-070')]);
   r = await call('POST', '/bookings/scan/GF-070', [e, 'student'], { action: 'checkin' });
-  check('on the library network the check-in works', r.status === 200 && (await statusOf(idE)) === 'active', r.body.error);
-  check('network ranges: CIDR and prefixes', library.onLibraryNetwork('::ffff:192.168.4.20', '192.168.4.0/24') && library.onLibraryNetwork('10.1.2.3', '10.1.') && !library.onLibraryNetwork('10.2.2.3', '10.1.') && library.onLibraryNetwork('8.8.8.8', ''));
+  check('a camera that has stopped reporting refuses self check-in', r.status === 409 && (await statusOf(idE)) === 'upcoming', r.body.error);
+  r = await call('POST', `/bookings/${idE}/checkin`, librarian);
+  check('reception can still check the student in', r.status === 200 && (await statusOf(idE)) === 'active', r.body.error);
   check('staff cannot use the student scan', (await call('POST', '/bookings/scan/GF-070', librarian, { action: 'checkout' })).status === 403);
 
   // ---------- Reports and QR sheet ----------
   r = await call('GET', '/admin/reports?days=30', librarian);
   check('librarians can read reports', r.status === 200 && Array.isArray(r.body.insights) && r.body.insights.length > 0, r.body.error);
-  check('reports count QR check-ins and away check-outs', r.body.summary.qrCheckins === 2 && r.body.summary.awayCheckouts >= 1, JSON.stringify(r.body.summary));
+  check('reports count QR check-ins and away check-outs', r.body.summary.qrCheckins === 1 && r.body.summary.deskCheckins === 2 && r.body.summary.awayCheckouts >= 1, JSON.stringify(r.body.summary));
   check('reports include the heat map and zones', Array.isArray(r.body.heatmap) && r.body.heatmap.length > 0 && r.body.zones.length > 0);
   r = await call('GET', '/admin/seats/qr?floor=1', admin);
   check('admins get printable QR codes per seat', r.status === 200 && r.body.seats.length > 0 && r.body.seats[0].svg.startsWith('<svg') && /\?seat=GF-/.test(r.body.seats[0].url));
