@@ -554,11 +554,27 @@ function zoneOverlapsPerson(zone, person) {
   return overlap / (zone.w * zone.h) >= 0.25 || overlap / (person.w * person.h) >= 0.4;
 }
 
+// One person sits in one seat. A seated person's box (arms, chair, desk) often spills over the
+// neighbouring seats, so each person is given only the seat that best matches where their body is:
+// the seat containing the lower-middle of their box (roughly the hips), nearest centre first;
+// failing that, the overlapping seat that covers most of the person.
+function seatForPerson(zones, person) {
+  const anchorX = person.x + person.w / 2;
+  const anchorY = person.y + person.h * 0.75;
+  const centreDistance = (zone) => Math.hypot(zone.x + zone.w / 2 - anchorX, zone.y + zone.h / 2 - anchorY);
+  const containing = zones.filter((zone) => anchorX >= zone.x && anchorX <= zone.x + zone.w && anchorY >= zone.y && anchorY <= zone.y + zone.h);
+  if (containing.length) return containing.sort((a, b) => centreDistance(a) - centreDistance(b))[0].seatCode;
+  const covered = (zone) => Math.max(0, Math.min(zone.x + zone.w, person.x + person.w) - Math.max(zone.x, person.x)) * Math.max(0, Math.min(zone.y + zone.h, person.y + person.h) - Math.max(zone.y, person.y));
+  const overlapping = zones.filter((zone) => zoneOverlapsPerson(zone, person));
+  return overlapping.length ? overlapping.sort((a, b) => covered(b) - covered(a))[0].seatCode : null;
+}
+
 function recordSample(cam, persons) {
   cam.persons = persons;
+  const taken = new Set(persons.map((person) => seatForPerson(cam.zones, person)).filter(Boolean));
   for (const zone of cam.zones) {
     const samples = (cam.samples[zone.seatCode] ||= []);
-    samples.push(persons.some((person) => zoneOverlapsPerson(zone, person)));
+    samples.push(taken.has(zone.seatCode));
     if (samples.length > SAMPLE_WINDOW) samples.shift();
     if (samples.length < 3) continue;
     const occupiedSamples = samples.filter(Boolean).length;
