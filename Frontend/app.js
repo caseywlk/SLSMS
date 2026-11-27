@@ -262,6 +262,8 @@ const state = {
   pomodoro: { phase: "focus", secondsRemaining: null, running: false },
 };
 let pomodoroInterval = null;
+// The browser's "install this app" offer, kept until the student taps Install app (see the service worker setup below).
+let installPrompt = null;
 const app = document.querySelector("#app");
 const ICONS = {
   dot: '<circle cx="12" cy="12" r="4" fill="currentColor"/>',
@@ -298,6 +300,7 @@ const ICONS = {
     '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/>',
   shield: '<path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3Z"/>',
   message: '<path d="M4 5h16v11H9l-5 4V5Z"/><path d="M8 9h8M8 12h5"/>',
+  install: '<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M12 7v7m-3-3 3 3 3-3M10 18h4"/>',
   qr: '<rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h3v3h-3zM21 14v.01M14 21h.01M17 21h4v-4"/>',
   star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1 6.2L12 17.3l-5.5 2.9 1-6.2L3 9.6l6.2-.9L12 3Z"/>',
   spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>',
@@ -815,7 +818,7 @@ function shell(content) {
     day: "numeric",
     month: "long",
   });
-  app.innerHTML = `<div class="app-shell"><aside class="sidebar ${state.menuOpen ? "open" : ""}">${brandMarkup()}<div class="sidebar-nav">${menu}</div><div class="sidebar-bottom"><button class="user-card" data-view="profile"><span class="user-avatar">${esc(initials(state.user.fullName))}</span><span class="user-meta"><strong>${esc(state.user.fullName)}</strong><small>${esc(ROLE_LABELS[state.user.role] || state.user.role)}</small></span></button><button class="nav-item logout" data-action="logout">${icon("logout")}<span>Sign out</span></button></div></aside><button class="menu-overlay ${state.menuOpen ? "open" : ""}" data-action="close-menu" aria-label="Close menu"></button><main class="main-content"><header class="topbar"><button class="menu-button" data-action="toggle-menu" aria-label="Open menu" aria-expanded="${state.menuOpen}">${icon("menu")}</button><div class="crumb"><span>MUBAS Library</span>${icon("chevron")}<strong>${state.view === "overview" && isStaff() ? "Dashboard" : VIEW_TITLES[state.view] || "Overview"}</strong></div><div class="top-actions"><span class="today">${icon("calendar")}${today}</span><button class="icon-button" data-view="notifications" aria-label="Notifications${unread ? `, ${unread} unread` : ""}">${icon("bell")}${unread ? `<i>${unread}</i>` : ""}</button><button class="avatar" data-view="profile" aria-label="Open profile">${esc(initials(state.user.fullName))}</button></div></header><section class="page-content">${content}</section></main></div>`;
+  app.innerHTML = `<div class="app-shell"><aside class="sidebar ${state.menuOpen ? "open" : ""}">${brandMarkup()}<div class="sidebar-nav">${menu}</div><div class="sidebar-bottom">${installPrompt ? `<button class="nav-item" data-action="install-app">${icon("install")}<span>Install app</span></button>` : ""}<button class="user-card" data-view="profile"><span class="user-avatar">${esc(initials(state.user.fullName))}</span><span class="user-meta"><strong>${esc(state.user.fullName)}</strong><small>${esc(ROLE_LABELS[state.user.role] || state.user.role)}</small></span></button><button class="nav-item logout" data-action="logout">${icon("logout")}<span>Sign out</span></button></div></aside><button class="menu-overlay ${state.menuOpen ? "open" : ""}" data-action="close-menu" aria-label="Close menu"></button><main class="main-content"><header class="topbar"><button class="menu-button" data-action="toggle-menu" aria-label="Open menu" aria-expanded="${state.menuOpen}">${icon("menu")}</button><div class="crumb"><span>MUBAS Library</span>${icon("chevron")}<strong>${state.view === "overview" && isStaff() ? "Dashboard" : VIEW_TITLES[state.view] || "Overview"}</strong></div><div class="top-actions"><span class="today">${icon("calendar")}${today}</span><button class="icon-button" data-view="notifications" aria-label="Notifications${unread ? `, ${unread} unread` : ""}">${icon("bell")}${unread ? `<i>${unread}</i>` : ""}</button><button class="avatar" data-view="profile" aria-label="Open profile">${esc(initials(state.user.fullName))}</button></div></header><section class="page-content">${content}</section></main></div>`;
 }
 
 function header(label, title, description, action = "") {
@@ -1569,6 +1572,14 @@ document.addEventListener("click", async (event) => {
     render();
     return;
   }
+  if (action === "install-app" && installPrompt) {
+    const prompt = installPrompt;
+    installPrompt = null;
+    prompt.prompt();
+    await prompt.userChoice;
+    render();
+    return;
+  }
   if (action === "close-menu") {
     state.menuOpen = false;
     render();
@@ -1939,6 +1950,22 @@ setInterval(async () => {
 function isTyping() {
   const active = document.activeElement;
   return Boolean(active && ["TEXTAREA", "INPUT"].includes(active.tagName) && active.value);
+}
+
+// Installable app: the service worker keeps the app's files on the phone; Chrome and Edge offer "Install app"
+// through beforeinstallprompt, which shows the sidebar button. (iPhone users use Share > Add to Home Screen.)
+window.addEventListener("beforeinstallprompt", (event) => {
+  event.preventDefault();
+  installPrompt = event;
+  if (state.user) render();
+});
+window.addEventListener("appinstalled", () => {
+  installPrompt = null;
+  toast("App installed. Open MUBAS Seats from your home screen.");
+  if (state.user) render();
+});
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => navigator.serviceWorker.register("/sw.js").catch(() => {}));
 }
 
 (async () => {
